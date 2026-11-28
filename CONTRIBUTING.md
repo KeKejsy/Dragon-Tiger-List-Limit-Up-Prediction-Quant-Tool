@@ -135,6 +135,30 @@ test: 补 NDCG 手算校验
 
 标签动了，之前所有回测数字作废。README 里的结论要一起更新，否则后人会拿着过期数字做判断。
 
+### 6. 换行符统一 LF，别把 CRLF 带进来
+
+仓库根目录有 `.gitattributes`（`* text=auto eol=lf`），正常用编辑器改不会出问题。
+
+但**用脚本批量改文件时必须显式指定换行符** —— Windows 上 Python 的
+`Path.write_text()` 默认把 `\n` 转成 `\r\n`：
+
+```python
+p.write_text(s, encoding="utf-8", newline="\n")   # 对
+p.write_text(s, encoding="utf-8")                  # 错，会写进 CRLF
+```
+
+这个坑真踩过：用脚本批量补 README 时，4 个文件被写成 CRLF 提交，
+剩下 12 个是索引 LF / 工作区 CRLF，混在一起。后果是别人改一行、
+你看到整个文件都变了，`git blame` 也全乱。
+
+提交前自查一条命令就够：
+
+```bash
+git ls-files --eol | grep crlf    # 应该没有输出
+```
+
+纯换行符的提交已经记进 `.git-blame-ignore-revs`，blame 会跳过它。
+
 ---
 
 ## PR 检查清单
