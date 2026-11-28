@@ -1,0 +1,451 @@
+"""Step 21: 把原始数据补齐到最新交易日（增量、幂等、不动历史行）。
+
+为什么需要这个脚本
+  01~10 都是"整表重建 + 文件已存在就跳过"的断点续传设计。补历史时很省事，
+  但每天增量会集体失效：
+    01_fetch_lhb.py        2026 年的 parquet 已存在 → 整个年份跳过，新上榜日永远进不来
+    04b_fetch_daily_sina   END 硬编码 → 新日期被截断
+    02_fetch_minute.py     分钟线文件已存在 → 跳过，新的 bar 进不来
+    10_build_seal_features 全量重算 3125 只，为了 38 只票付全量代价
+
+  本脚本只做「增量追加」：读现有文件 → 只取比它更新的行 → append。
+  历史行一个字节都不动，所以不会因为重跑把已有数据洗掉。
+
+用法
+  ./.venv/Scripts/python.exe scripts/21_update_latest.py
+  ./.venv/Scripts/python.exe scripts/21_update_latest.py --days 3        # 只回溯 3 个自然日
+  ./.venv/Scripts/python.exe scripts/21_update_latest.py --skip-minute   # 只要日线（快速试跑）
+
+幂等：跑第二遍时四个步骤都会报「无需更新」。
+"""
+import argparse
+import sys
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+RAW = ROOT / "data" / "raw"
+LHB_DIR = RAW / "lhb"
+LHB_MB = LHB_DIR / "lhb_main_board.parquet"
+DAILY = RAW / "daily"
+MINUTE = RAW / "minute"
+PROC = ROOT / "data" / "processed"
+SEAL = PROC / "seal_features.parquet"
+
+MINUTE_FIELDS = "date,time,open,high,low,close,volume,amount"
+SLEEP_SINA = 0.45
+PAD_DAYS = 7          # 新股没有分钟线时，按上榜日 ±7 天拉
+
+
+# ---------------------------------------------------------------- 基础工具
+def is_main_board(code: str) -> bool:
+    return str(code).startswith(("600", "601", "603", "605", "000", "001", "002"))
+
+
+def reason_type(r: str) -> str:
+    """与 01_fetch_lhb.py 里的规则逐条对齐。改这里必须同步改那边。"""
+    r = str(r)
+    if "7%" in r and "涨幅" in r:
+        return "涨幅偏离7"
+    if "20%" in r and "涨幅" in r:
+        return "涨幅偏离20"
+    if "换手率" in r:
+        return "换手率20"
+    if "振幅" in r:
+        return "振幅"
+    if "跌幅" in r:
+        return "跌幅偏离"
+    return "其他"
+
+
+def sina_code(code: str) -> str:
+    return ("sh" if code.startswith("6") else "sz") + code
+
+
+def bs_code(code: str) -> str:
+    return ("sh." if code.startswith("6") else "sz.") + code
+
+
+# ---------------------------------------------------------------- A 龙虎榜
+def step_lhb(days: int, backfill: int, log: list) -> tuple[set[str], list[str]]:
+    """返回 (最近 backfill 个交易日的上榜股票, 这些日期)。
+
+    注意：返回的**不是**"本次新增的股票"。第一遍补完 11-27 之后，第二遍再跑
+    "新增"就是空的，会导致后面几步全部跳过、断点续不上。所以目标永远是
+    "主表最后 N 个交易日"，缺什么补什么。
+    """
+    import akshare as ak
+
+    old = pd.read_parquet(LHB_MB)
+    old["上榜日"] = pd.to_datetime(old["上榜日"])
+    old_max = old["上榜日"].max().date()
+    # pandas 3.x 不允许 datetime64[s] 与 date 直接比较，统一成 Timestamp
+    old_max_ts = pd.Timestamp(old_max)
+
+    end = date.today()
+    start = min(end - timedelta(days=days), old_max)   # 至少覆盖到已有最后一天的下一天
+    log.append(f"\n[A] 龙虎榜：现有 {len(old):,} 条，最新 {old_max}；"
+               f"拉取 {start} ~ {end}")
+
+    try:
+        new = ak.stock_lhb_detail_em(start_date=start.strftime("%Y%m%d"),
+                                     end_date=end.strftime("%Y%m%d"))
+    except Exception as e:
+        log.append(f"  [!] 接口失败 {type(e).__name__}: {str(e)[:120]}")
+        return set(), []
+
+    if new is None or len(new) == 0:
+        log.append("  [!] 返回空，可能不是交易日或数据未发布")
+        return set(), []
+
+    new = new.copy()
+    new["代码"] = new["代码"].astype(str).str.zfill(6)
+    new = new[new["代码"].map(is_main_board)]
+    new = new[~new["上榜原因"].astype(str).str.contains("退市整理", na=False)]
+    new["is_st"] = new["名称"].astype(str).str.contains("ST", case=False, na=False).astype(int)
+    new["reason_type"] = new["上榜原因"].map(reason_type)
+    new["上榜日"] = pd.to_datetime(new["上榜日"])
+
+    if new.empty:
+        log.append("  主板无新增上榜记录（最新已齐）")
+        merged = old
+        added = 0
+    else:
+        # 列对齐：主表可能有 new 没有的列，反之亦然
+        before_n = len(old)
+        merged = pd.concat([old, new], ignore_index=True, sort=False)
+        key = ["代码", "上榜日", "上榜原因"]
+        merged = merged.drop_duplicates(subset=key, keep="first")
+        merged = merged.sort_values("上榜日", kind="mergesort").reset_index(drop=True)
+        added = len(merged) - before_n
+        merged.to_parquet(LHB_MB, index=False)
+
+        # 2026 年的年度文件也同步一份，避免 01 脚本重跑时把新版覆盖回旧版
+        y2026 = LHB_DIR / "lhb_2026.parquet"
+        if y2026.exists() and new["上榜日"].dt.year.eq(2026).any():
+            y = pd.read_parquet(y2026)
+            y["代码"] = y["代码"].astype(str).str.zfill(6)
+            y["上榜日"] = pd.to_datetime(y["上榜日"])
+            y2 = pd.concat([y, new], ignore_index=True, sort=False)
+            y2 = y2.drop_duplicates(subset=key, keep="first").sort_values("上榜日")
+            y2.to_parquet(y2026, index=False)
+            log.append(f"  lhb_2026.parquet 同步：{len(y):,} → {len(y2):,}")
+
+        log.append(f"  实际新增 {added} 条（拉回 {len(new)} 条，"
+                   f"与主表重复 {len(new) - added} 条）")
+        if added:
+            for d, n in new.groupby(new["上榜日"].dt.strftime("%Y-%m-%d")).size().items():
+                hit = int((merged["上榜日"].dt.strftime("%Y-%m-%d") == d).sum())
+                log.append(f"    {d}: 上榜 {hit} 条")
+
+    # 目标永远是「主表最后 backfill 个交易日」，与本次是否新增无关
+    merged["上榜日"] = pd.to_datetime(merged["上榜日"])
+    all_days = sorted(merged["上榜日"].dt.strftime("%Y-%m-%d").unique())
+    target = all_days[-backfill:]
+    # 注意：merged["上榜日"] 是 datetime64，拿字符串 isin 永远匹配不上
+    sub = merged[merged["上榜日"].dt.strftime("%Y-%m-%d").isin(target)]
+    codes = set(sub["代码"].unique())
+    log.append(f"  回填目标：{target}（{len(codes)} 只）")
+    return codes, target
+
+
+# ---------------------------------------------------------------- B 日线
+def step_daily(codes: set[str], target_dates: list[str], log: list) -> set[str]:
+    """只 append 比现有文件更新的日期，不重写历史。返回真正补到的股票。"""
+    import akshare as ak
+
+    if not codes:
+        log.append("\n[B] 日线：无目标股票，跳过")
+        return set()
+
+    target_end = max(target_dates)
+    updated, failed, no_new = set(), [], 0
+    log.append(f"\n[B] 日线：待检查 {len(codes)} 只，目标补到 {target_end}")
+
+    for i, code in enumerate(sorted(codes), 1):
+        fp = DAILY / f"{code}.parquet"
+        try:
+            # 先看本地，已够新就不发请求（省掉整轮 0.45s/只）
+            if fp.exists():
+                old = pd.read_parquet(fp)
+                if str(pd.to_datetime(old["date"]).max().date()) >= target_end:
+                    no_new += 1
+                    continue
+
+            raw = ak.stock_zh_a_hist_sina(symbol=sina_code(code))
+            if raw is None or len(raw) <= 30:
+                failed.append(code)
+                continue
+            d = raw.copy()
+            d["date"] = pd.to_datetime(d["date"])
+            d = d.sort_values("date").reset_index(drop=True)
+            for c in ("open", "high", "low", "close", "volume", "amount"):
+                d[c] = pd.to_numeric(d[c], errors="coerce")
+            d["preclose"] = d["close"].shift(1)
+            d = d[d["preclose"].notna()]
+            d["pct_chg"] = (d["close"] / d["preclose"] - 1) * 100
+            d["chg"] = d["close"] - d["preclose"]
+            d["amplitude"] = (d["high"] - d["low"]) / d["preclose"] * 100
+            d["turn"] = pd.to_numeric(d.get("turnover"), errors="coerce") * 100
+            d["float_cap"] = d["close"] * pd.to_numeric(d.get("outstanding_share"),
+                                                        errors="coerce")
+            d["code"] = code
+            d["src"] = "sina"
+            d["date"] = d["date"].dt.strftime("%Y-%m-%d")
+            cols = ["code", "date", "open", "high", "low", "close", "preclose",
+                    "volume", "amount", "amplitude", "pct_chg", "chg", "turn",
+                    "float_cap", "src"]
+            d = d[[c for c in cols if c in d.columns]]
+
+            if fp.exists():
+                old = pd.read_parquet(fp)
+                last = str(pd.to_datetime(old["date"]).max().date())
+                add = d[d["date"] > last]
+                if add.empty:
+                    no_new += 1
+                    continue
+                out = pd.concat([old, add], ignore_index=True, sort=False)
+            else:
+                out = d
+            out.to_parquet(fp, index=False)
+            updated.add(code)
+        except Exception:
+            failed.append(code)
+        if i % 20 == 0:
+            log.append(f"    ... {i}/{len(codes)}")
+        time.sleep(SLEEP_SINA)
+
+    log.append(f"  补到新日期 {len(updated)} 只 | 已是最新 {no_new} 只 | 失败 {len(failed)} 只")
+    if failed:
+        log.append(f"  失败清单（前 10）：{failed[:10]}")
+    return updated
+
+
+# ---------------------------------------------------------------- C 分钟线
+def step_minute(codes: set[str], lhb_dates: list[str], log: list) -> set[str]:
+    if not codes:
+        log.append("\n[C] 分钟线：无目标股票，跳过")
+        return set()
+
+    import baostock as bs
+
+    target_end = max(lhb_dates)
+    # 本地已含目标日的直接跳过，避免重复请求
+    todo = []
+    for code in sorted(codes):
+        fp = MINUTE / f"{bs_code(code)}.parquet"
+        if fp.exists():
+            try:
+                cur = pd.read_parquet(fp, columns=["date"])
+                if target_end in set(pd.to_datetime(cur["date"]).dt.strftime("%Y-%m-%d")):
+                    continue
+            except Exception:
+                pass
+        todo.append(code)
+    if not todo:
+        log.append(f"\n[C] 分钟线：{len(codes)} 只都已覆盖 {target_end}，跳过")
+        return set(codes)
+
+    log.append(f"\n[C] 分钟线：{len(codes)} 只中 {len(todo)} 只待补（目标 {target_end}）")
+
+    lg = bs.login()
+    if lg.error_code != "0":
+        log.append(f"\n[C] [!] baostock 登录失败 {lg.error_code}")
+        return set()
+
+    old_lhb = pd.read_parquet(LHB_MB)
+    old_lhb["上榜日"] = pd.to_datetime(old_lhb["上榜日"]).dt.strftime("%Y-%m-%d")
+    updated, failed = set(), []
+    today = date.today().strftime("%Y-%m-%d")
+
+    try:
+        for i, code in enumerate(todo, 1):
+            bcode = bs_code(code)
+            fp = MINUTE / f"{bcode}.parquet"
+
+            # 该拉哪一段：有文件就从它最后一天往前一天开始；没文件就按上榜日 ±7 天
+            if fp.exists():
+                cur = pd.read_parquet(fp)
+                cur["date"] = pd.to_datetime(cur["date"]).dt.strftime("%Y-%m-%d")
+                start = (pd.to_datetime(cur["date"].max())
+                         - timedelta(days=1)).strftime("%Y-%m-%d")
+                windows = [(start, today)]
+            else:
+                cur = pd.DataFrame()
+                ds = sorted(old_lhb[old_lhb["代码"] == code]["上榜日"].unique())
+                if not ds:
+                    failed.append(code)
+                    continue
+                wins, cs, ce = [], None, None
+                for d in ds:
+                    dt = pd.to_datetime(d)
+                    s, e = (dt - timedelta(days=PAD_DAYS)).strftime("%Y-%m-%d"), \
+                           (dt + timedelta(days=PAD_DAYS)).strftime("%Y-%m-%d")
+                    if ce and pd.to_datetime(s) <= pd.to_datetime(ce) + timedelta(days=1):
+                        ce = max(ce, e)
+                    else:
+                        if cs:
+                            wins.append((cs, ce))
+                        cs, ce = s, e
+                if cs:
+                    wins.append((cs, ce))
+                windows = wins
+
+            frames, bad = [], False
+            for s, e in windows:
+                rs = bs.query_history_k_data_plus(bcode, MINUTE_FIELDS, s, e, "5", "3")
+                rows = []
+                while rs.error_code == "0" and rs.next():
+                    rows.append(rs.get_row_data())
+                if rs.error_code != "0":
+                    bad = True
+                    break
+                if rows:
+                    frames.append(pd.DataFrame(rows, columns=rs.fields))
+                time.sleep(0.2)
+
+            if bad or not frames:
+                failed.append(code)
+                continue
+
+            add = pd.concat(frames, ignore_index=True)
+            # baostock 返回的全是字符串，不转数值的话与旧文件（float）拼接会变成
+            # object 列，pyarrow 直接拒绝写入
+            for c in ("open", "high", "low", "close", "volume", "amount"):
+                add[c] = pd.to_numeric(add[c], errors="coerce")
+            add["date"] = pd.to_datetime(add["date"]).dt.strftime("%Y-%m-%d")
+            out = pd.concat([cur, add], ignore_index=True) if len(cur) else add
+            out = out.drop_duplicates(subset=["date", "time"], keep="last")
+            out = out.sort_values(["date", "time"]).reset_index(drop=True)
+            out.to_parquet(fp, index=False)
+            updated.add(code)
+            if i % 10 == 0:
+                log.append(f"    ... {i}/{len(codes)}")
+    finally:
+        bs.logout()
+
+    log.append(f"  更新 {len(updated)} 只 | 失败 {len(failed)} 只")
+    if failed:
+        log.append(f"  失败清单（前 10）：{failed[:10]}")
+    return updated
+
+
+# ---------------------------------------------------------------- D 封板特征
+def step_seal(codes: set[str], lhb_dates: list[str], log: list) -> None:
+    """只重算这几只票在新增上榜日的封板特征，追加到现有文件。"""
+    from src.features.seal import build_seal_features
+
+    if not codes or not lhb_dates:
+        log.append("\n[D] 封板特征：无新增，跳过")
+        return
+    if not SEAL.exists():
+        log.append("\n[D] [!] seal_features.parquet 不存在，请先跑 10_build_seal_features.py")
+        return
+
+    seal = pd.read_parquet(SEAL)
+    seal["date"] = pd.to_datetime(seal["date"]).dt.strftime("%Y-%m-%d")
+    # 想要的是 (code, date) 全组合，缺哪一对补哪一对
+    want = (pd.MultiIndex.from_product([sorted(codes), lhb_dates], names=["code", "date"])
+            .to_frame(index=False))
+    todo = want.merge(seal[["code", "date", "s_is_zt"]], on=["code", "date"], how="left")
+    need = todo[todo["s_is_zt"].isna()]
+    missing = need["code"].unique().tolist()
+    log.append(f"\n[D] 封板特征：目标 {len(want)} 对，已有 "
+               f"{len(want) - len(need)} 对，待算 {len(need)} 对 / {len(missing)} 只")
+
+    if not missing:
+        return
+
+    parts, failed = [], []
+    for code in missing:
+        mfp = MINUTE / f"{bs_code(code)}.parquet"
+        dfp = DAILY / f"{code}.parquet"
+        if not mfp.exists() or not dfp.exists():
+            failed.append(code)
+            continue
+        try:
+            minute = pd.read_parquet(mfp)
+            daily = pd.read_parquet(dfp)
+            feat = build_seal_features(minute, daily, code)
+            if not feat.empty:
+                feat["date"] = pd.to_datetime(feat["date"]).dt.strftime("%Y-%m-%d")
+                feat = feat[feat["date"].isin(lhb_dates)]
+                if not feat.empty:
+                    parts.append(feat)
+        except Exception:
+            failed.append(code)
+
+    if not parts:
+        log.append(f"  没有新封板特征（失败 {len(failed)} 只）")
+        return
+
+    new = pd.concat(parts, ignore_index=True)
+    for c in seal.columns:
+        if c not in new.columns:
+            new[c] = pd.NA
+    new = new[[c for c in seal.columns]]
+    out = pd.concat([seal, new], ignore_index=True)
+    out = out.drop_duplicates(subset=["code", "date"], keep="last")
+    out = out.sort_values(["date", "code"]).reset_index(drop=True)
+    out.to_parquet(SEAL, index=False)
+    log.append(f"  追加 {len(new)} 行（{len(parts)} 只），"
+               f"seal_features {len(seal):,} → {len(out):,} 行")
+    if failed:
+        log.append(f"  失败 {len(failed)} 只：{failed[:10]}")
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--days", type=int, default=6, help="回溯自然日数（默认 6）")
+    ap.add_argument("--backfill-days", type=int, default=2,
+                    help="回填最近 N 个交易日（默认 2，够覆盖上一个交易日）")
+    ap.add_argument("--skip-minute", action="store_true", help="跳过分钟线（快速试跑）")
+    ap.add_argument("--skip-daily", action="store_true", help="跳过日线")
+    args = ap.parse_args()
+
+    log = [f"=== Step 21: 增量补数  {datetime.now():%Y-%m-%d %H:%M} ==="]
+
+    codes, dates = step_lhb(args.days, args.backfill_days, log)
+    if not args.skip_daily:
+        step_daily(codes, dates, log)
+    if not args.skip_minute:
+        got = step_minute(codes, dates, log)
+        step_seal(got, dates, log)
+
+    # 收尾体检
+    log.append("\n=== 体检 ===")
+    lhb = pd.read_parquet(LHB_MB)
+    lhb["上榜日"] = pd.to_datetime(lhb["上榜日"])
+    latest_day = lhb["上榜日"].max()
+    # 不能拿固定的 000001 当代表 —— 它不在最新上榜名单里，日线本来就该停在更早的日期
+    probe = lhb[lhb["上榜日"] == latest_day]["代码"].unique()
+    ok = 0
+    for c in probe:
+        fp = DAILY / f"{c}.parquet"
+        if not fp.exists():
+            continue
+        d = pd.read_parquet(fp)
+        if str(pd.to_datetime(d["date"]).max().date()) >= str(latest_day.date()):
+            ok += 1
+    log.append(f"  龙虎榜最新    {latest_day.date()} （{len(lhb):,} 条）")
+    log.append(f"  该日上榜 {len(probe)} 只，日线已同步 {ok} 只"
+               + ("  [OK]" if ok == len(probe) else "  [!!] 有缺口，标签会算错"))
+    if SEAL.exists():
+        s = pd.read_parquet(SEAL)
+        n_new = int((pd.to_datetime(s["date"]) >= latest_day).sum()) if len(s) else 0
+        log.append(f"  封板特征最新  {pd.to_datetime(s['date']).max().date()} "
+                   f"（{len(s):,} 行，最新上榜日有 {n_new} 条）")
+
+    text = "\n".join(log)
+    print(text)
+    (PROC / "update_latest_report.txt").write_text(text, encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

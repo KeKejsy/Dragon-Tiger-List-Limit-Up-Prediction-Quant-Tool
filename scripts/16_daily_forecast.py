@@ -49,11 +49,12 @@ from sklearn.metrics import roc_auc_score
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.features.build import available_features  # noqa: E402
-from src.models.calibrate import (calibrate_by_year, head_bias,  # noqa: E402
-                                  monotonic_violations, reliability)
+from src.models.calibrate import (calibrate_apply, calibrate_by_year,  # noqa: E402
+                                  head_bias, monotonic_violations, reliability)
 from src.models.rank import fit_ranker, seed_params, topk  # noqa: E402
 
 DATA = "data/processed/dataset_v1.parquet"
+PENDING = "data/processed/pending_latest.parquet"   # 标签待定：T+1 还没发生的那一天
 OUT = Path("data/processed/forecast_oos.parquet")
 REPORT = Path("data/processed/forecast_report.txt")
 
@@ -85,11 +86,18 @@ def sample_weight(tr: pd.DataFrame) -> np.ndarray:
 
 
 def walk_forward(df: pd.DataFrame, feats: list[str], log: list,
-                 use_rank: bool = True) -> pd.DataFrame:
-    """全部目标一起滚动，返回带样本外预测的 DataFrame。"""
+                 use_rank: bool = True) -> tuple[pd.DataFrame, dict]:
+    """全部目标一起滚动，返回 (样本外预测, 末折模型)。
+
+    末折模型单独返回，专门用来预测「标签还没产生」的最新一天。
+    必须用它而不是「拿全量数据重训一个」：末折模型训练截止 2025-12-31（含 embargo），
+    与 2026 全年回测、与后面拟合的校准器是同一个模型版本。用全量重训会把分数分布
+    平移，而校准器是在旧分布上拟合的，两者拼起来就是错的。
+    """
     parts = []
+    deploy: dict = {}
     dates_all = np.sort(df["上榜日"].unique())
-    for tr_end, te_s, te_e in FOLDS:
+    for k, (tr_end, te_s, te_e) in enumerate(FOLDS):
         before = dates_all[dates_all <= np.datetime64(tr_end)]
         cutoff = before[-EMBARGO] if len(before) > EMBARGO else np.datetime64(tr_end)
         tr = df[df["上榜日"] <= cutoff]
@@ -134,17 +142,41 @@ def walk_forward(df: pd.DataFrame, feats: list[str], log: list,
         log.append(line)
         parts.append(te)
 
-    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+        if k == len(FOLDS) - 1:
+            deploy = {"limit": m, "5pct_bin": m5,
+                      "rank": mr if use_rank else None, "gap": mg,
+                      "cutoff": str(cutoff)[:10], "n_train": len(tr)}
+
+    oos = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+    return oos, deploy
+
+
+def predict_pending(pend: pd.DataFrame, deploy: dict, feats: list[str]) -> pd.DataFrame:
+    """用末折模型给待预测样本打分。只做打分，不做校准（校准要用 oos 拟合）。"""
+    out = pend.copy()
+    out["p_limit"] = deploy["limit"].predict(out[feats])
+    out["p_5pct_bin"] = deploy["5pct_bin"].predict(out[feats])
+    out["s_5pct"] = (deploy["rank"].predict(out[feats]) if deploy.get("rank") is not None
+                     else out["p_5pct_bin"])
+    out["pred_gap"] = deploy["gap"].predict(out[feats])
+    return out
 
 
 def advice(row) -> str:
-    """操作意见。只用已验证过的规则，不编。"""
+    """操作意见。只用已验证过的规则，不编。
+
+    封板判定必须用 p_is_zt（日线口径 = 收盘是否在涨停价），不能用 s_is_zt。
+    s_is_zt 的真实含义是「盘中曾封住」——实测有 987 条（3.3%）是炸板，
+    s_is_zt=1 但收盘没封住。用 s_is_zt 会把这些票说成「T日封板」，直接误导下单。
+    """
     parts = []
-    sealed = row.get("s_is_zt") == 1
+    sealed = row.get("p_is_zt") == 1
     gap = row.get("pred_gap", np.nan)
 
     if sealed:
         parts.append("T日封板")
+    elif row.get("s_is_zt") == 1:
+        parts.append("T日炸板未封")          # 盘中封过、收盘掉下来，性质完全不同
     else:
         parts.append("T日未封板")
 
@@ -159,10 +191,122 @@ def advice(row) -> str:
             parts.append(f"预期低开{gap:.1f}%")
 
     if sealed and pd.notna(gap) and gap <= 0:
-        parts.append("低开≤3%可买(已验证+0.52%)")
+        parts.append("低开≤3%可买(单笔+0.33%/回撤80%)")
     elif not sealed:
         parts.append("未封板，低开也只有-0.13%，建议观望")
     return " · ".join(parts)
+
+
+def render_day(day_all: pd.DataFrame, header: str, log: list[str], top: int = 15) -> None:
+    """打印一个交易日的预测表 + 低开候选。
+
+    day_all 传当日**全部**样本，内部才截 top —— 低开候选要的是一整天里筛，
+    不能只在前 top 里筛，否则会漏掉分数一般但预期低开的票。
+    """
+    day = day_all.sort_values("s_5pct", ascending=False).head(top)
+    log.append(f"\n\n{'='*74}")
+    log.append(f"  {header}")
+    log.append(f"{'='*74}")
+    log.append(f"{'代码':<8}{'名称':<9}{'P(涨停)':>8}{'P(≥5%)':>8}{'预期开盘':>9}"
+               f"{'T日涨幅':>9}  操作意见")
+    log.append("-" * 74)
+    for _, r in day.iterrows():
+        nm = str(r.get("名称", ""))[:7]
+        log.append(
+            f"{r['代码']:<8}{nm:<9}"
+            f"{r['p_limit_cal']*100:>7.0f}%{r['p_5pct_cal']*100:>7.0f}%"
+            f"{r['pred_gap']:>+8.1f}%{r['f_pct_chg']*100:>+8.1f}%  "
+            f"{advice(r)}")
+    log.append("-" * 74)
+    log.append("按 5% 分数降序。概率已校准，可直接当频率理解。")
+    log.append("「预期开盘」是回归点估计，误差约 3pp，只用来看方向。")
+
+    # 低开候选必须同时满足「T日真封板」——已验证的正期望格子是
+    # 「T日封板 + T+1 低开≤-2%」。炸板股和未封板股不在此列，列进去等于给错信号。
+    low = day_all[(day_all["pred_gap"] <= 0) & (day_all.get("p_is_zt") == 1)]
+    low = low.sort_values("s_5pct", ascending=False)
+    log.append(f"\n{'-'*74}")
+    log.append("  【低开候选】T日封板 + 预期低开 —— 只有这批值得挂条件单")
+    log.append(f"{'-'*74}")
+    if low.empty:
+        log.append("  今日无符合条件的标的（需同时满足：T日真封板 + 预期明日低开）。")
+        log.append("  未封板/炸板的票即使低开也没有正期望，不要挂单。")
+        return
+    log.append(f"{'代码':<8}{'名称':<9}{'P(涨停)':>8}{'P(≥5%)':>8}"
+               f"{'预期开盘':>9}{'T收盘':>8}{'触发价':>8}{'股数(1万)':>10}")
+    log.append("-" * 74)
+    for _, r in low.head(8).iterrows():
+        nm = str(r.get("名称", ""))[:7]
+        close = float(r["收盘价"])
+        trig = round(close * 0.97, 2)
+        shares = int(10000 / trig // 100 * 100) if trig > 0 else 0
+        log.append(
+            f"{r['代码']:<8}{nm:<9}"
+            f"{r['p_limit_cal']*100:>7.0f}%{r['p_5pct_cal']*100:>7.0f}%"
+            f"{r['pred_gap']:>+8.1f}%{close:>8.2f}{trig:>8.2f}{shares:>10}")
+    log.append("-" * 74)
+    log.append("  买入规则：明日开盘价 ≤ 触发价才买，否则放弃；T+2 卖出。一元跌停无法成交，跳过。")
+    log.append("  实测（低开≤-2% + Top3 + 日内，已扣 0.35% 成本）：单笔 +0.33%、胜率 48.9%、")
+    log.append("  中位 -0.09%（靠右尾赚钱）、最大回撤 -80%。这是唯一正期望的格子，但绝不是稳态策略。")
+
+
+def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
+                    top: int) -> list[str]:
+    """预测「T+1 还没发生」的最新上榜日，并把预测存档。
+
+    校准口径与回测严格一致：
+      P(涨停) 二分类 → 用 2026 年之前全部样本外预测拟合 isotonic
+      P(≥5%)  排序分 → 只用 2025 年（上一年）拟合，因为它随模型版本平移
+    """
+    log: list[str] = []
+    fp = Path(PENDING)
+    if not fp.exists():
+        return log
+    pend = pd.read_parquet(fp)
+    if not len(pend):
+        return log
+    pend["上榜日"] = pd.to_datetime(pend["上榜日"])
+    day = pend["上榜日"].max()
+    got = predict_pending(pend, deploy, feats)
+
+    hist_lim = oos[oos["上榜日"] < pd.Timestamp("2026-01-01")]
+    got["p_limit_cal"], ok_lim = calibrate_apply(hist_lim, "p_limit", "y_limit",
+                                                 got["p_limit"])
+    hist5 = oos[oos["上榜日"].dt.year == 2025]
+    if not len(hist5):
+        hist5 = hist_lim
+    got["p_5pct_cal"], ok5 = calibrate_apply(hist5, "s_5pct", "y_5pct", got["s_5pct"])
+    if not ok5:
+        got["p_5pct_cal"] = got["p_5pct_bin"]
+
+    nxt = (day + pd.tseries.offsets.BDay(1)).date()
+    log.append(f"\n\n{'#'*74}")
+    log.append(f"#  最新盘后预测  {day.date()} 龙虎榜 → 下一交易日 {nxt}")
+    log.append(f"#  模型：末折（训练截止 {deploy['cutoff']}，{deploy['n_train']:,} 条），"
+               f"与 2026 全年回测同一口径")
+    log.append(f"#  候选 {len(got)} 只（核心池 = 单日涨幅榜 + 三日涨幅榜，已剔 ST / 次新）")
+    log.append(f"#  校准：P(涨停) 用 2026 前样本外拟合，P(≥5%) 用 2025 年拟合"
+               f"（{'均已校准' if ok_lim and ok5 else '部分未校准，已标注'}）")
+    log.append(f"{'#'*74}")
+    render_day(got, f"{day.date()} 盘后预测 · T+1 交易日 {nxt}", log, top)
+
+    # 存档：这是唯一事后补不回来的东西（模型衰减只能靠它判断）
+    keep = [c for c in ("代码", "名称", "上榜日", "收盘价", "f_pct_chg", "p_zt_streak",
+                        "s_is_zt", "s_seal_ratio", "p_limit_cal", "p_5pct_cal",
+                        "pred_gap") if c in got.columns]
+    rec = got[keep].copy()
+    rec["生成时间"] = pd.Timestamp.now().floor("s")
+    rec["训练截止"] = deploy["cutoff"]
+    hist_fp = Path("data/processed/forecast_history.parquet")
+    if hist_fp.exists():
+        old = pd.read_parquet(hist_fp)
+        allr = pd.concat([old, rec], ignore_index=True)
+    else:
+        allr = rec
+    allr = allr.drop_duplicates(subset=["代码", "上榜日"], keep="last")
+    allr.to_parquet(hist_fp, index=False)
+    log.append(f"\n预测已存档 → {hist_fp}（累计 {len(allr):,} 行）")
+    return log
 
 
 def main():
@@ -170,6 +314,8 @@ def main():
     ap.add_argument("--date", default=None, help="输出该交易日的预测表")
     ap.add_argument("--top", type=int, default=15)
     ap.add_argument("--no-rank", action="store_true", help="退回纯二分类，用于对照")
+    ap.add_argument("--no-pending", action="store_true",
+                    help="不预测最新待定日（只跑回测）")
     args = ap.parse_args()
 
     log = ["=== 每日预测：T+1 涨停 / ≥5% 概率 ==="]
@@ -187,7 +333,7 @@ def main():
                + ("　【--no-rank：已退回纯二分类】" if args.no_rank else ""))
 
     log.append("\n--- 滚动验证（每年一折，embargo 10 日）---")
-    oos = walk_forward(df, feats, log, use_rank=not args.no_rank)
+    oos, deploy = walk_forward(df, feats, log, use_rank=not args.no_rank)
     if oos.empty:
         print("\n".join(log))
         return
@@ -236,55 +382,18 @@ def main():
     oos.to_parquet(OUT, index=False)
     log.append(f"\n写入 {OUT}")
 
-    # ---------------- 单日预测表 ----------------
+    # ---------------- 单日预测表（历史回测） ----------------
     if args.date:
         day = oos[oos["上榜日"] == pd.Timestamp(args.date)].copy()
         if day.empty:
             avail = sorted(oos["上榜日"].dt.strftime("%Y-%m-%d").unique())[-5:]
             log.append(f"\n{args.date} 无样本外预测。最近可用日期：{avail}")
         else:
-            day = day.sort_values("s_5pct", ascending=False).head(args.top)
-            log.append(f"\n\n{'='*74}")
-            log.append(f"  {args.date} 盘后预测 · T+1 交易日")
-            log.append(f"{'='*74}")
-            log.append(f"{'代码':<8}{'名称':<9}{'P(涨停)':>8}{'P(≥5%)':>8}{'预期开盘':>9}"
-                       f"{'T日涨幅':>9}  操作意见")
-            log.append("-" * 74)
-            for _, r in day.iterrows():
-                nm = str(r.get("名称", ""))[:7]
-                log.append(
-                    f"{r['代码']:<8}{nm:<9}"
-                    f"{r['p_limit_cal']*100:>7.0f}%{r['p_5pct_cal']*100:>7.0f}%"
-                    f"{r['pred_gap']:>+8.1f}%{r['f_pct_chg']*100:>+8.1f}%  "
-                    f"{advice(r)}")
-            log.append("-" * 74)
-            log.append("按 5% 分数降序。概率已按年滚动校准，可直接当频率理解。")
-            log.append("「预期开盘」是回归点估计，误差约 3pp，只用来看方向。")
+            render_day(day, f"{args.date} 盘后预测 · T+1 交易日", log, args.top)
 
-            # 副表：低开候选 —— 唯一有正期望的那批
-            low = oos[oos["上榜日"] == pd.Timestamp(args.date)].copy()
-            low = low[low["pred_gap"] <= 0].sort_values("s_5pct", ascending=False)
-            log.append(f"\n{'-'*74}")
-            log.append("  【低开候选】预期明日低开 —— 只有这批值得挂条件单")
-            log.append(f"{'-'*74}")
-            if low.empty:
-                log.append("  今日无预期低开的标的。全部预期高开，按已验证的规则不应追高。")
-            else:
-                log.append(f"{'代码':<8}{'名称':<9}{'P(涨停)':>8}{'P(≥5%)':>8}"
-                           f"{'预期开盘':>9}{'T收盘':>8}{'触发价':>8}{'股数(1万)':>10}")
-                log.append("-" * 74)
-                for _, r in low.head(8).iterrows():
-                    nm = str(r.get("名称", ""))[:7]
-                    close = float(r["收盘价"])
-                    trig = round(close * 0.97, 2)
-                    shares = int(10000 / trig // 100 * 100) if trig > 0 else 0
-                    log.append(
-                        f"{r['代码']:<8}{nm:<9}"
-                        f"{r['p_limit_cal']*100:>7.0f}%{r['p_5pct_cal']*100:>7.0f}%"
-                        f"{r['pred_gap']:>+8.1f}%{close:>8.2f}{trig:>8.2f}{shares:>10}")
-                log.append("-" * 74)
-                log.append("  买入规则：明日开盘价 ≤ 触发价才买，否则放弃；T+2 卖出。")
-                log.append("  一元跌停无法成交，直接跳过。实测单笔 +0.53%（已扣 0.35% 成本）。")
+    # ---------------- 最新一天：真正拿去用的那个预测 ----------------
+    if not args.no_pending:
+        log.extend(forecast_latest(oos, deploy, feats, args.top))
 
     REPORT.write_text("\n".join(log), encoding="utf-8")
     print("\n".join(log))

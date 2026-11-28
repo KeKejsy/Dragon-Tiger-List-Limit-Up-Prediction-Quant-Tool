@@ -47,6 +47,26 @@ def calibrate_by_year(df: pd.DataFrame, score_col: str, label: str,
     return out, ok
 
 
+def calibrate_apply(hist: pd.DataFrame, score_col: str, label: str,
+                    scores: pd.Series, min_n: int = 400) -> tuple[pd.Series, bool]:
+    """用 hist 拟合 isotonic，把概率映射应用到**还没有标签**的新样本上。
+
+    为什么不能直接用 calibrate_by_year
+        那个函数按年份循环，本质是「今年用往年的样本外预测校准今年」。
+        而待预测的那一天根本没有标签（T+1 还没发生），进不了年份循环。
+        这里把「拟合」和「应用」拆开：拟合仍只用历史，应用对象可以是将来的分数。
+
+    返回 (概率, 是否真的校准过)。样本不够或标签单一时原样返回并标 False，
+    不伪造概率。
+    """
+    h = hist.dropna(subset=[score_col, label])
+    if len(h) < min_n or h[label].nunique() < 2:
+        return pd.Series(np.asarray(scores, dtype=float), index=scores.index), False
+    ir = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0)
+    ir.fit(h[score_col], h[label])
+    return pd.Series(ir.predict(np.asarray(scores, dtype=float)), index=scores.index), True
+
+
 def reliability(df: pd.DataFrame, prob_col: str, label: str, bins: int = 5) -> pd.DataFrame:
     """可靠性表：预测分桶 vs 实际正样本率。两列接近才算校准好了。"""
     d = df[df[label].notna()].copy()

@@ -34,9 +34,10 @@ PROC = ROOT / "data" / "processed"
 DAILY = ROOT / "data" / "raw" / "daily"
 OUT_PARQUET = PROC / "dataset_v1.parquet"
 OUT_REPORT = PROC / "dataset_v1_report.txt"
+PENDING = PROC / "pending_latest.parquet"   # 标签待定（T+1 未发生）的最新上榜日
 
 LABEL_COLS = ["y_limit", "y_limit_tradable", "y_5pct", "y_open_profit",
-              "gap", "intraday", "ret_t1", "valid", "lp_next"]
+              "gap", "intraday", "ret_t1", "valid", "lp_next", "next_date"]
 
 
 def attach_code_features(feat: pd.DataFrame, log: list[str]) -> pd.DataFrame:
@@ -110,6 +111,18 @@ def main():
     funnel.append(("剔除 ST", len(df)))
     df = df[df.get("p_is_new_listed", 0) != 1]
     funnel.append(("剔除上市<20交易日", len(df)))
+
+    # --- 标签待定样本 ---
+    # next_date 为空 ⟺ 该股日线的最后一行 ⟺ T+1 还没发生。这不是脏数据，
+    # 就是"今天盘后要预测的这批"，必须单独存下来，否则被下面的 valid 过滤吃掉。
+    latest = df["上榜日"].max()
+    pend = df[(df["上榜日"] >= latest - pd.Timedelta(days=3))
+              & (df["next_date"].isna()) & (df["date"].notna())].copy()
+    if len(pend):
+        pend.to_parquet(PENDING, index=False)
+        log.append(f"\n待预测样本 {len(pend)} 行（{pend['上榜日'].max().date()}）"
+                   f"→ {PENDING.name}")
+
     df = df[df["valid"] == 1]
     funnel.append(("剔除标签无效(停牌/缺T+1)", len(df)))
 
