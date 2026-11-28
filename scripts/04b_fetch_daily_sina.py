@@ -13,7 +13,11 @@
   data/raw/daily_sina_manifest.csv
 
 新浪字段：date open high low close volume amount outstanding_share turnover
-  volume 单位是**股**（东财是手，差 100 倍）。量能特征只用比值，不受影响。
+  volume 单位是**股**（东财是手，差 100 倍）。
+  ⚠️ 这里原先写的是「量能特征只用比值，不受影响」——**这是错的**。
+  比值要求分子分母同单位：混源文件里「当日(股) / 前5日均量(手)」会虚高 100 倍，
+  p_vol_ratio 直接变成 120 左右。2026-11-28 已把全库新浪行统一换算成手，
+  并在 21_update_latest.py 里做同样处理。新增数据不要再犯。
   outstanding_share 是流通股本，乘收盘价即流通市值。
 """
 import sys

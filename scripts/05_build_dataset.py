@@ -21,6 +21,8 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import argparse
+
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -76,13 +78,24 @@ def attach_code_features(feat: pd.DataFrame, log: list[str]) -> pd.DataFrame:
 
 
 def main():
+    ap = argparse.ArgumentParser(description="组装训练数据集")
+    ap.add_argument("--core-only", action="store_true",
+                    help="只保留核心池（单日涨幅榜+三日涨幅榜），Step 9 之前的旧口径")
+    args = ap.parse_args()
+
     log: list[str] = []
     log.append("=== Step 5: 组装数据集 ===")
 
     feat = pd.read_parquet(PROC / "features_lhb.parquet")
     log.append(f"输入龙虎榜特征 {len(feat):,} 行")
-    feat = feat[feat["in_core_pool"] == 1].copy()
-    log.append(f"核心池（单日榜+三日榜） {len(feat):,} 行")
+    if args.core_only:
+        feat = feat[feat["in_core_pool"] == 1].copy()
+        log.append(f"核心池（单日榜+三日榜） {len(feat):,} 行")
+    else:
+        # 默认全池。Step 21 实测：全池 Top10 涨停率 37.9% > 核心池 33.9%，
+        # 且日均候选 38 只 > 18 只。把"明显不会涨停"的票放进来当陪衬，
+        # 模型反而更容易挑出真票 —— 之前锁死在涨幅榜是过度保守。
+        log.append(f"全池（所有上榜单，含换手率/振幅/跌幅榜） {len(feat):,} 行")
     if feat["上榜日"].dtype == object:
         feat["上榜日"] = pd.to_datetime(feat["上榜日"])
 
@@ -106,7 +119,7 @@ def main():
         log.append("未找到 seal_features.parquet，跳过封板特征")
 
     # 过滤漏斗
-    funnel = [("核心池", len(df))]
+    funnel = [("核心池" if args.core_only else "全池", len(df))]
     df = df[df["f_is_st"] == 0]
     funnel.append(("剔除 ST", len(df)))
     df = df[df.get("p_is_new_listed", 0) != 1]

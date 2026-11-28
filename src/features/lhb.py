@@ -138,25 +138,46 @@ def _row_features(df: pd.DataFrame, cfg: LhbFeatureConfig) -> pd.DataFrame:
 
 
 def _section_features(df: pd.DataFrame) -> pd.DataFrame:
-    """当日截面。同一天内的排名只用到当日数据，T 日盘后全部可见。"""
+    """当日截面。同一天内的排名只用到当日数据，T 日盘后全部可见。
+
+    ⚠️ 这里有个必须守住的细节：截面特征**不能留下 NaN**。
+    原本的写法是 `net.where(core).groupby(...).rank()`，非核心池样本全部变成 NaN。
+    LightGBM 会把 NaN 当成一个可分裂的取值学进去 —— 2026-11-28 实测，训练集
+    51.8% 是 NaN（对应 other 池，涨停率 8.8%），但模型对单个 NaN 样本给出
+    +0.68 的 SHAP 正贡献。平时核心池占一半没暴露；一旦某天核心池骤降到 4/29
+    （2026-11-27 指数涨 3.73%，个股涨停 10% 的偏离值只有 6.27%，不足 7% 门槛，
+    单日涨幅榜清零），整表 86% 是 NaN，模型会给所有票都打高分。
+
+    所以：排名仍只在核心池内做（跌幅榜的高净买额不该挤掉涨幅榜），
+    但非核心池的排名填成「排在核心池之后」这个确定性值，不留空洞。
+    """
     core = df["pool"].isin([POOL_SINGLE, POOL_THREE_DAY])
     df["f_peer_n"] = df.groupby(CN_DATE)["代码"].transform("size")
-    df["f_core_n"] = df[core].groupby(CN_DATE)["代码"].transform("size")
-    df["f_core_n"] = df["f_core_n"].fillna(df["f_peer_n"])
+    # f_core_n 是「当日核心池只数」，同一交易日的所有票都该拿到同一个数。
+    # 不能用 df[core].groupby(...).transform("size") —— 那是先过滤成子表再算，
+    # 非核心池的票拿到 NaN，填 0 后语义就变成「这只票不在核心池」，与 f_is_core 重复，
+    # 而且模型会把这个 0 学成强信号（实测 SHAP +0.97，直接把未封板的票推到 93%）。
+    core_cnt = df[core].groupby(CN_DATE)["代码"].size()
+    df["f_core_n"] = df[CN_DATE].map(core_cnt).fillna(0).astype(int)
+    df["f_is_core"] = core.astype(int)          # 显式告诉模型「是不是核心池」
 
     net = df[CN_NET].astype(float)
-    # 排名只在核心池内做，避免被跌幅榜的负值干扰
     rank = net.where(core).groupby(df[CN_DATE]).rank(ascending=False, method="min")
-    df["f_rank_net_buy"] = rank
-    df["f_rank_net_buy_pct"] = rank / df["f_core_n"]
+    # 非核心池 = 排在核心池全体之后
+    df["f_rank_net_buy"] = rank.fillna(df["f_core_n"] + 1)
+    # 分母用「当日上榜总数」，这样 (0,1] 区间天然可解释
+    df["f_rank_net_buy_pct"] = df["f_rank_net_buy"] / df["f_peer_n"].clip(lower=1)
 
     g = net.where(core).groupby(df[CN_DATE])
     mean = g.transform("mean")
     std = g.transform("std").replace(0, np.nan)
+    # 当天没有核心池时，基准退回全池，避免整列 NaN
+    mean = mean.fillna(net.groupby(df[CN_DATE]).transform("mean"))
+    std = std.fillna(net.groupby(df[CN_DATE]).transform("std").replace(0, np.nan))
     df["f_net_buy_z"] = (net - mean) / std
 
-    # 当日资金集中度：本股净买额 / 当日正净买额合计
-    pos_sum = net.where(core & (net > 0)).groupby(df[CN_DATE]).transform("sum")
+    # 当日资金集中度：本股净买额 / 当日正净买额合计（分母用全池，本来就是「当日合计」）
+    pos_sum = net.where(net > 0).groupby(df[CN_DATE]).transform("sum")
     df["f_net_buy_share"] = net / pos_sum.replace(0, np.nan)
     return df
 
@@ -276,7 +297,7 @@ ROW_FEATURES = [
     "f_is_3day", "f_is_single", "f_is_st", "f_is_sh", "f_n_reason",
 ]
 SECTION_FEATURES = [
-    "f_peer_n", "f_core_n", "f_rank_net_buy", "f_rank_net_buy_pct",
+    "f_peer_n", "f_core_n", "f_is_core", "f_rank_net_buy", "f_rank_net_buy_pct",
     "f_net_buy_z", "f_net_buy_share",
 ]
 MARKET_FEATURES = [

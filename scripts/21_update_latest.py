@@ -186,6 +186,10 @@ def step_daily(codes: set[str], target_dates: list[str], log: list) -> set[str]:
             d = d.sort_values("date").reset_index(drop=True)
             for c in ("open", "high", "low", "close", "volume", "amount"):
                 d[c] = pd.to_numeric(d[c], errors="coerce")
+            # 新浪 volume 单位是「股」，东财是「手」，差 100 倍。必须换算成手。
+            # 只做比值也不行：混源文件里「当日(股)/前5日均量(手)」会虚高 100 倍，
+            # 量比直接变成 120，模型会误判成「放量 80 倍 = 必涨停」。
+            d["volume"] = (d["volume"] / 100).round()
             d["preclose"] = d["close"].shift(1)
             d = d[d["preclose"].notna()]
             d["pct_chg"] = (d["close"] / d["preclose"] - 1) * 100

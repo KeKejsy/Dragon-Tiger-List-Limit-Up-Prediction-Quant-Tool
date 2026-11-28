@@ -251,7 +251,7 @@ def render_day(day_all: pd.DataFrame, header: str, log: list[str], top: int = 15
 
 
 def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
-                    top: int) -> list[str]:
+                    top: int, core_only: bool = False) -> list[str]:
     """预测「T+1 还没发生」的最新上榜日，并把预测存档。
 
     校准口径与回测严格一致：
@@ -263,6 +263,8 @@ def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
     if not fp.exists():
         return log
     pend = pd.read_parquet(fp)
+    if core_only and "in_core_pool" in pend.columns:
+        pend = pend[pend["in_core_pool"] == 1]
     if not len(pend):
         return log
     pend["上榜日"] = pd.to_datetime(pend["上榜日"])
@@ -316,6 +318,8 @@ def main():
     ap.add_argument("--no-rank", action="store_true", help="退回纯二分类，用于对照")
     ap.add_argument("--no-pending", action="store_true",
                     help="不预测最新待定日（只跑回测）")
+    ap.add_argument("--core-only", action="store_true",
+                    help="只保留核心池（单日涨幅榜+三日涨幅榜），旧口径对照")
     args = ap.parse_args()
 
     log = ["=== 每日预测：T+1 涨停 / ≥5% 概率 ==="]
@@ -323,6 +327,9 @@ def main():
     df["上榜日"] = pd.to_datetime(df["上榜日"])
     df = df.sort_values("上榜日").reset_index(drop=True)
     df = df[df["y_limit"].notna()].reset_index(drop=True)
+    if args.core_only:
+        df = df[df["in_core_pool"] == 1].reset_index(drop=True)
+        log.append("【--core-only：只保留核心池，旧口径】")
 
     feats = [c for c in available_features(df)
              if not c.startswith("y_") and c not in ("ret_t1", "gap", "intraday",
@@ -393,7 +400,8 @@ def main():
 
     # ---------------- 最新一天：真正拿去用的那个预测 ----------------
     if not args.no_pending:
-        log.extend(forecast_latest(oos, deploy, feats, args.top))
+        log.extend(forecast_latest(oos, deploy, feats, args.top,
+                                   core_only=args.core_only))
 
     REPORT.write_text("\n".join(log), encoding="utf-8")
     print("\n".join(log))
