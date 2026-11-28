@@ -59,9 +59,42 @@
 
 > 装包必须用阿里云源。清华源对 pip 请求返回 403，官方源在超时重试。
 
+### 数据怎么拿（clone 下来第一件事）
+
+仓库里**只有代码，没有数据**。`data/raw` 有 657 MB、单文件超 GitHub 的 100 MB 上限，
+所以按惯例不入库。两条路：
+
+```bash
+./.venv/Scripts/python.exe scripts/00_get_data.py            # 先体检，告诉你缺什么
+./.venv/Scripts/python.exe scripts/00_get_data.py --download  # A 下成品数据集，约 19 MB
+./.venv/Scripts/python.exe scripts/00_get_data.py --pipeline  # B 自己重跑管线
+```
+
+**A 路线**下 `data_v1.zip`（`dataset_v1` + `seal_features` + `ds1440`），解压即用，
+适合只改模型、改标签、做回测的人。**B 路线**是重跑 01→05，改特征的人必须走 ——
+成品数据集里没有 raw 层。5 分钟线要跑一整晚，见 `scripts/09_nightly.py`。
+
+### 协作开发
+
+分支、提交规范、这个项目的特殊规矩（未来函数、Decimal 涨停价、新特征必须做消融）
+都在 [CONTRIBUTING.md](CONTRIBUTING.md)。核心几条：
+
+- `main` 受保护，一律开分支 + PR，CI 绿了再合
+- 每次 push 自动跑 131 个单测（`.github/workflows/ci.yml`）
+- 新结论要写进 README，**包括试过没用的**——这个项目的价值一半在失败记录里
+
+```bash
+git switch -c feat/xxx
+git commit -m "feat: 做了什么"
+git push -u origin feat/xxx
+```
+
+然后去 GitHub 开 PR。
+
 ### 已跑通的脚本
 
 ```bash
+./.venv/Scripts/python.exe scripts/00_get_data.py          # 数据体检 / 下载
 ./.venv/Scripts/python.exe scripts/01_fetch_lhb.py        # 龙虎榜 7 年，约 2.5 分钟
 ./.venv/Scripts/python.exe scripts/04_fetch_daily.py      # 日线（东财，会被限流）
 ./.venv/Scripts/python.exe scripts/04b_fetch_daily_sina.py # 日线补齐（新浪，稳）
@@ -78,6 +111,8 @@
 ./.venv/Scripts/python.exe scripts/16_daily_forecast.py --date 2026-11-25  # ★ 每日概率预测
 ./.venv/Scripts/python.exe scripts/17_predict_seal_1440.py     # 14:40 封板预测
 ./.venv/Scripts/python.exe scripts/18_train_rank5.py           # LambdaRank vs 二分类（含显著性检验）
+./.venv/Scripts/python.exe scripts/19_diagnose_feasibility.py  # 可行性三诊断（持有期/回撤/成本）
+./.venv/Scripts/python.exe scripts/20_probe_feature_value.py   # 新特征消融（值不值得做）
 ./.venv/Scripts/python.exe scripts/09_nightly.py --minutes 470  # 夜间补数调度器（幂等、带锁）
 ```
 

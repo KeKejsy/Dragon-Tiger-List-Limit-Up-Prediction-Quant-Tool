@@ -1,0 +1,31 @@
+name: tests
+
+# 这个项目的核心资产是「口径正确」：涨停价用 Decimal、特征不许 shift(-k)、
+# 标签不能把 T+1 的信息漏进 T 日。这些约束全靠单测守，所以每次 push 都必须跑。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # 只装跑单测需要的包。akshare / baostock 是数据回填用的，
+      # 单测不碰网络，装了只会让 CI 慢两分钟。
+      - name: 安装测试依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pandas==3.1.1" "numpy==2.5.5" "pyarrow==26.0.1" \
+                      "lightgbm==4.7.0" "scikit-learn==1.9.1" "scipy==1.18.1"
+
+      - name: 跑单测
+        run: python -m unittest discover -s tests -v
