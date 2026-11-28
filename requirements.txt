@@ -1,10 +1,11 @@
 # 龙虎榜涨停预测项目依赖
-# Python 3.13.12（非 3.14，3.14 太新部分科学计算库无 wheel）
+# Python 3.13（非 3.14，3.14 太新部分科学计算库无 wheel）
 #
 # 重建环境：
+#   py -3.13 -m venv .venv
 #   .venv/Scripts/python.exe -m pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple
 #
-# 运行脚本（不要用裸 python，系统 PATH 里的 python 是 3.14，没有这些库）：
+# 运行脚本（不要用裸 python，系统 PATH 里的 python 可能是别的版本，没有这些库）：
 #   .venv/Scripts/python.exe scripts/xxx.py
 
 # 数据处理

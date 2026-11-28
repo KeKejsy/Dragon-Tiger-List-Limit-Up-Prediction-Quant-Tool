@@ -41,10 +41,11 @@
 
 ### 环境
 
-项目自带虚拟环境 `.venv`（Python 3.13.12），不要用系统 `python`（那是 3.14，没装依赖）。
+项目内的 `.venv` 用 Python 3.13.12 建的，不入库，clone 下来需按下面步骤自建。
+不要用系统 `python`（版本对不上，也没装依赖）。
 
 ```bash
-# 所有人（包括 AI 助手）跑脚本都用这个
+# 跑脚本一律走这个解释器
 ./.venv/Scripts/python.exe scripts/xxx.py
 
 # 跑测试
@@ -54,6 +55,10 @@
 从零重建环境：
 
 ```bash
+# 需要 Python 3.13（3.14 太新，部分科学计算库还没出 wheel）
+py -3.13 -m venv .venv                    # Windows
+python3.13 -m venv .venv                  # macOS / Linux
+
 ./.venv/Scripts/python.exe -m pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple
 ```
 
