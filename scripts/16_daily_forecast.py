@@ -271,6 +271,37 @@ def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
     day = pend["上榜日"].max()
     got = predict_pending(pend, deploy, feats)
 
+    # ---- 极端日自检 ----
+    # 2026-11-27 的教训：指数暴涨让龙虎榜「涨幅偏离7%」清零（涨停 10% 减上证 3.73%
+    # 只剩 6.27%，不足门槛），核心池只剩 4 只，其余 25 只是振幅/换手/跌幅榜。
+    # 模型对这批样本严重外推：预测中位 41.8%（样本外中位 8.7%），把「当天跌 10%」
+    # 的票算成 78% 涨停概率。宁可只给 4 只，也不给 29 只错的。
+    extreme = False
+    if "in_core_pool" in got.columns:
+        recent_year = oos["上榜日"].dt.year.max()
+        base_med = float(oos[oos["上榜日"].dt.year == recent_year]["p_limit"].median())
+        raw_med = float(got["p_limit"].median())
+        n_all, n_core = len(got), int((got["in_core_pool"] == 1).sum())
+        why = []
+        if n_all < 10:
+            why.append(f"候选仅 {n_all} 只（平时日均 30+）")
+        if base_med > 0 and raw_med > 3 * base_med:
+            why.append(f"预测中位 {raw_med * 100:.1f}% 是样本外中位 "
+                       f"{base_med * 100:.1f}% 的 {raw_med / base_med:.1f} 倍")
+        if why:
+            log.append("\n[!] 极端日自检触发：" + "；".join(why))
+            if 0 < n_core < n_all:
+                log.append(f"    已自动回退到核心池：{n_all} 只 -> {n_core} 只"
+                           "（全池输出在这天不可信）")
+                log.append("    注：下面的概率仍由全池模型给出，绝对值可能偏高几个点；"
+                           "要精确值请用 --core-only 重跑（核心池模型）")
+                got = got[got["in_core_pool"] == 1].copy()
+                extreme = True
+            elif n_core == 0:
+                log.append("    当天核心池为空，无法回退 —— 下面的数字不可用于决策")
+            else:
+                log.append("    候选全部属于核心池，照常输出，概率仍请谨慎")
+
     hist_lim = oos[oos["上榜日"] < pd.Timestamp("2026-01-01")]
     got["p_limit_cal"], ok_lim = calibrate_apply(hist_lim, "p_limit", "y_limit",
                                                  got["p_limit"])
@@ -286,7 +317,8 @@ def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
     log.append(f"#  最新盘后预测  {day.date()} 龙虎榜 → 下一交易日 {nxt}")
     log.append(f"#  模型：末折（训练截止 {deploy['cutoff']}，{deploy['n_train']:,} 条），"
                f"与 2026 全年回测同一口径")
-    log.append(f"#  候选 {len(got)} 只（核心池 = 单日涨幅榜 + 三日涨幅榜，已剔 ST / 次新）")
+    scope = "核心池 · 极端日自动回退" if extreme else "全部上榜股"
+    log.append(f"#  候选 {len(got)} 只 · {scope}（已剔 ST / 次新）")
     log.append(f"#  校准：P(涨停) 用 2026 前样本外拟合，P(≥5%) 用 2025 年拟合"
                f"（{'均已校准' if ok_lim and ok5 else '部分未校准，已标注'}）")
     log.append(f"{'#'*74}")
