@@ -1,0 +1,26 @@
+# 统一换行符：仓库里一律 LF，检出到工作区也是 LF。
+# 不加这个文件的话，Windows 协作者改一行、Linux 协作者再改一行，
+# 会互相看到「整个文件都变了」的假 diff。
+#
+# 注意：gitignore / gitattributes 都不支持行内注释，
+# 一行只能是一个模式（之前栽过：`dist/  # 注释` 导致 dist/ 根本没被忽略）。
+* text=auto eol=lf
+
+# Windows 脚本必须 CRLF，否则 cmd.exe 解析出错
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+
+# 二进制：不做换行转换，也不让 diff 尝试按文本展示
+*.parquet  binary
+*.feather  binary
+*.zip      binary
+*.gz       binary
+*.png      binary
+*.jpg      binary
+*.jpeg     binary
+*.xlsx     binary
+*.pdf      binary
+
+# 生成物不计入 GitHub 的语言统计，免得 CSV 把仓库标成 "CSV 项目"
+data/meta/*.csv  linguist-vendored
