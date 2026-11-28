@@ -1,0 +1,4 @@
+﻿event_date,event_type,scope,ratio_before,ratio_after,source,impact_on_this_project
+2020-08-24,board_limit,chinext,0.10,0.20,深交所创业板注册制首批上市,情绪分流：主板连板高度下台阶；2020-08 前后样本不可混训
+2023-02-17,listing_rules,main_board_new,无涨跌幅5日,无涨跌幅5日,全面注册制正式实施,新股定价机制改变；次新股逻辑前后不同
+2026-07-06,st_limit,main_board_st,0.05,0.10,沪深交易所《交易规则(2026年修订)》,标签口径断点：ST 涨停价计算比例切换，跨该日的 ST 样本需单独处理

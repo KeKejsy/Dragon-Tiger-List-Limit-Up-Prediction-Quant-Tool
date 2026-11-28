@@ -1,0 +1,28 @@
+# 虚拟环境（313 MB，可重建，不要提交）
+.venv/
+
+# 数据（体积大且可从接口再生，不入库；meta 层是手工维护的配置，必须保留）
+data/raw/
+data/interim/
+data/processed/
+*.parquet
+
+# 但元数据要入库：制度事件表、交易日历、抓取清单
+!data/meta/*.csv
+
+# 输出
+output/
+
+# 编辑器 / 助手工具的项目内元数据（含本地路径与自动化配置，不入库）
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 日志
+*.log
+
+# 系统
+.DS_Store
+Thumbs.db

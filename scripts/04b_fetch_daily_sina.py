@@ -1,0 +1,115 @@
+"""Step 4b: 用新浪补日线（东财 push2 限流时的备用通道）。
+
+为什么可以混用两个源
+  实测同一只股票、1541-1672 个重叠交易日，新浪与东财的**收盘价最大差 0.0000**。
+  唯一差别是 `preclose`：
+    东财 = 交易所口径（除权日正确）
+    新浪 = 前一日收盘（除权日会偏，除权幅度小的日子偏差也小）
+  所以混用不会造成价格口径不一致，只会在除权日让标签略偏。
+  等东财解封后，可用 scripts/04_fetch_daily.py 重取覆盖，把 preclose 升级成精确值。
+
+输出
+  data/raw/daily/{code}.parquet    与 04 脚本同 schema，多一列 src 与 float_cap
+  data/raw/daily_sina_manifest.csv
+
+新浪字段：date open high low close volume amount outstanding_share turnover
+  volume 单位是**股**（东财是手，差 100 倍）。量能特征只用比值，不受影响。
+  outstanding_share 是流通股本，乘收盘价即流通市值。
+"""
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parent.parent
+META = ROOT / "data" / "meta"
+OUT = ROOT / "data" / "raw" / "daily"
+OUT.mkdir(parents=True, exist_ok=True)
+MANIFEST = ROOT / "data" / "raw" / "daily_sina_manifest.csv"
+
+SLEEP = 0.45
+START = "2015-01-01"     # 比 2020 再往前留一段，给动量特征和上市天数用
+END = "2026-11-26"       # 与龙虎榜数据截止日对齐
+
+
+def sina_code(code: str) -> str:
+    return ("sh" if code.startswith("6") else "sz") + code
+
+
+def fetch_one(code: str) -> tuple[pd.DataFrame | None, str]:
+    import akshare as ak
+
+    try:
+        raw = ak.stock_zh_a_hist_sina(symbol=sina_code(code))
+        if raw is None or len(raw) <= 30:
+            return None, "empty"
+
+        d = raw.copy()
+        d["date"] = pd.to_datetime(d["date"])
+        d = d.sort_values("date").reset_index(drop=True)
+        for c in ("open", "high", "low", "close", "volume", "amount"):
+            d[c] = pd.to_numeric(d[c], errors="coerce")
+
+        d["preclose"] = d["close"].shift(1)
+        d = d[(d["date"] >= pd.Timestamp(START)) & (d["date"] <= pd.Timestamp(END))].copy()
+        d = d[d["preclose"].notna()]
+        if len(d) < 60:
+            return None, "empty"
+
+        d["pct_chg"] = (d["close"] / d["preclose"] - 1) * 100
+        d["chg"] = d["close"] - d["preclose"]
+        d["amplitude"] = (d["high"] - d["low"]) / d["preclose"] * 100
+        d["turn"] = pd.to_numeric(d.get("turnover"), errors="coerce") * 100
+        d["float_cap"] = d["close"] * pd.to_numeric(d.get("outstanding_share"), errors="coerce")
+        d["code"] = code
+        d["src"] = "sina"
+        d["date"] = d["date"].dt.strftime("%Y-%m-%d")
+
+        cols = ["code", "date", "open", "high", "low", "close", "preclose",
+                "volume", "amount", "amplitude", "pct_chg", "chg", "turn", "float_cap", "src"]
+        return d[[c for c in cols if c in d.columns]], "ok"
+    except Exception as e:
+        name = type(e).__name__
+        return None, f"error:{name}"
+
+
+def main():
+    uni = pd.read_csv(META / "universe_main_board.csv", dtype={"代码": str})
+    codes = uni["代码"].str.zfill(6).tolist()
+    # 已用东财落盘的保留，只补缺的
+    done = {p.stem for p in OUT.glob("*.parquet")}
+    todo = [c for c in codes if c not in done]
+
+    print(f"=== Step 4b: 新浪补日线 ===", flush=True)
+    print(f"股票池 {len(codes)} | 已有 {len(done)} | 待补 {len(todo)}", flush=True)
+    if not todo:
+        print("没有缺口")
+        return
+
+    recs, t0, ok, fail = [], time.time(), 0, 0
+    for i, code in enumerate(todo, 1):
+        df, status = fetch_one(code)
+        if df is not None:
+            df.to_parquet(OUT / f"{code}.parquet", index=False)
+            ok += 1
+        else:
+            fail += 1
+        recs.append(dict(code=code, rows=0 if df is None else len(df), status=status,
+                         fetched_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+
+        if i % 50 == 0:
+            el = time.time() - t0
+            print(f"  [{i}/{len(todo)}] ok={ok} fail={fail} | {el/i:.2f}s/只 "
+                  f"| 剩余约 {el/i*(len(todo)-i)/60:.0f} 分钟", flush=True)
+        time.sleep(SLEEP)
+
+    pd.DataFrame(recs).to_csv(MANIFEST, index=False, encoding="utf-8")
+    print(f"\n完成 ok={ok} fail={fail} | {(time.time()-t0)/60:.1f} 分钟")
+    if fail:
+        print(pd.DataFrame(recs).query("status != 'ok'").head(10).to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()

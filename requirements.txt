@@ -1,0 +1,24 @@
+# 龙虎榜涨停预测项目依赖
+# Python 3.13.12（非 3.14，3.14 太新部分科学计算库无 wheel）
+#
+# 重建环境：
+#   .venv/Scripts/python.exe -m pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple
+#
+# 运行脚本（不要用裸 python，系统 PATH 里的 python 是 3.14，没有这些库）：
+#   .venv/Scripts/python.exe scripts/xxx.py
+
+# 数据处理
+pandas==3.1.1
+numpy==2.5.5
+
+# 数据源
+baostock==0.9.4
+akshare==1.20.70
+
+# Parquet 读写引擎
+pyarrow==26.0.1
+
+# 建模（LightGBM 二分类 / LambdaRank + isotonic 校准 + 显著性检验）
+lightgbm==4.7.0
+scikit-learn==1.9.1
+scipy==1.18.1
