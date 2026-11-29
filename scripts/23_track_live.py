@@ -147,12 +147,16 @@ def calibrate_table(d: pd.DataFrame, prob: str, label: str) -> pd.DataFrame:
 WEEK = "一二三四五六日"
 
 
-def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5) -> None:
+def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
+                   max_days: int = 30) -> None:
     """生成 Daily Situation.md：每天一节，最新的一天在最上面。
 
     给人看的，不是给程序看的。所以每节只列 Top N，把「当时的预测」
     和「事后真实」并排放，一眼能看出中没中。
     补跑的日子也必须出现 —— 但会标出来，免得当成当时真给的预测。
+
+    max_days 限制逐日明细的条数：补跑 200 多天时全展开会有几千行，
+    反而不想看。更早的去 live_track_detail.csv 查。
     """
     now = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
     L: list[str] = ["# Daily Situation", ""]
@@ -212,7 +216,13 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5) -> None:
         L.append("")
 
     # ---- 逐日，最新在上 ----
-    for d in sorted(allm["上榜日"].unique(), reverse=True):
+    days = sorted(allm["上榜日"].unique(), reverse=True)
+    shown, hidden = days[:max_days], days[max_days:]
+    if hidden:
+        L.append(f"> 下面只展开最近 {len(shown)} 个交易日，"
+                 f"更早的 {len(hidden)} 天见 `data/processed/live_track_detail.csv`。")
+        L.append("")
+    for d in shown:
         g = allm[allm["上榜日"] == d].sort_values("s_5pct", ascending=False)
         ts = pd.Timestamp(d)
         has = g["y_limit"].notna().any()

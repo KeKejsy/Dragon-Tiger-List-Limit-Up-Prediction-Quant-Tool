@@ -409,20 +409,12 @@ def backfill_predict(df: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
 
     alld_all = sorted(df["上榜日"].dt.strftime("%Y-%m-%d").unique())
     if days is None:
-        # 只补「存档最后一天之后」的缺口。注意存档里可能有一个比数据集更新的
-        # 日期（main 刚跑过 forecast_latest，把今天写进去了），要把它排除掉，
-        # 否则会误判成无缺口；也不能用 max(have) 直接当起点。
-        in_range = sorted(have & set(alld_all))
-        if in_range:
-            alld = [d for d in alld_all if d > in_range[-1]]
-        else:
-            # 存档里只有待定那天（或空），没法判断"漏了多久"。
-            # 默认回看一年，别一上来就把 2020 年以来的 1668 天全补一遍。
-            alld = alld_all[-250:]
-            log.append("  存档里没有可比的历史预测，默认回看最近 250 个交易日"
-                       "（要更多请用 --backfill N）")
-        log.append(f"\n=== 补跑预测：从 {alld[0] if alld else '-'} 起，"
-                   f"共 {len(alld)} 天待检查 ===")
+        # 「补全部缺口」= 数据集里所有没有预测记录的日子，不只是存档最后一天之后。
+        # 只往后找的话，存档里已经有某一天（比如刚跑过一次），前面的历史就永远不会
+        # 被补上 —— 用户要的是「把过去这段一次性补齐」，不是「接着往后记」。
+        # 训练截止之前的日子会在下面被裁掉，所以这里放心全扫。
+        alld = alld_all
+        log.append(f"\n=== 补跑预测：检查数据集全部 {len(alld)} 个交易日 ===")
     else:
         alld = alld_all[-days:]
         log.append(f"\n=== 补跑预测：最近 {len(alld)} 个交易日里缺 "
