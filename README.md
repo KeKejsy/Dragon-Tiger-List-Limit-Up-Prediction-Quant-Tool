@@ -66,19 +66,23 @@ python3.13 -m venv .venv                  # macOS / Linux
 
 ### 每个交易日怎么跑（预测下一个交易日）
 
-**最省事：双击 `daily.bat`**（项目根目录）。它按顺序做完下面四步，跑完停住等你看结果。
+**最省事：双击 `daily.bat`**（项目根目录）。它按顺序做完下面五步，跑完停住等你看结果。
 只想要预测、数据已是最新时，双击 `predict.bat` 即可（约 20 秒）。
+
+两个 bat 都走**全池口径**（回测 Top1 67.3%，优于核心池的 59.8%）；遇到极端日
+`16` 会自动回退到核心池，不需要你手动切。想强制看核心池口径就加 `--core-only`。
 
 命令行用户注意：`cd` 只接收一个路径参数，**不能把 `cd "目录"` 和执行命令写在同一行**，
 否则会报「系统找不到指定的路径」。要么分两行，要么用 `cd /d "目录" && .venv\Scripts\python.exe ...`。
 
-收盘后（**18:00 之后**，龙虎榜已公布）依次跑四条，总共约 3~5 分钟：
+收盘后（**18:00 之后**，龙虎榜已公布）依次跑五条，总共约 3~5 分钟：
 
 ```bash
 ./.venv/Scripts/python.exe scripts/21_update_latest.py   # ① 补当天三层数据
 ./.venv/Scripts/python.exe scripts/03_build_features.py  # ② 重算龙虎榜特征（15 秒）
 ./.venv/Scripts/python.exe scripts/05_build_dataset.py   # ③ 重拼数据集（约 2 分钟）
-./.venv/Scripts/python.exe scripts/16_daily_forecast.py  # ④ 出预测表
+./.venv/Scripts/python.exe scripts/16_daily_forecast.py  # ④ 出预测表 + 存档
+./.venv/Scripts/python.exe scripts/23_track_live.py      # ⑤ 对账昨天（10 秒）
 ```
 
 **为什么不能只跑 01~05**：那套脚本是「整表重建 + 文件已存在就跳过」的断点续传设计，
@@ -106,6 +110,48 @@ python3.13 -m venv .venv                  # macOS / Linux
 > embargo），不是拿全量数据重训的。这样它和 2026 全年回测、和后面拟合的校准器
 > 是同一个模型版本，概率才能直接读。实测把它换成「训练到最新一天」重训，P(涨停)
 > 只差 0.3~7pp（低概率区间放大），预期开盘差 1pp 以内，结论不变。
+
+### 实盘验证（跑一段时间后看什么）
+
+回测是拿历史重放，怎么调都能好看。**唯一能证伪模型的，是预测先落盘、结果后到。**
+所以每天跑第 ④ 步时，预测会自动写进 `forecast_history.parquet`，事后用 `23` 对账：
+
+```bash
+./.venv/Scripts/python.exe scripts/23_track_live.py
+./.venv/Scripts/python.exe scripts/23_track_live.py --exclude-extreme  # 剔除极端日再看一遍
+```
+
+输出 `data/processed/live_track_report.txt` 和逐日明细 `live_track_detail.csv`。
+
+**看什么，按灵敏度从高到低**：
+
+| 指标 | 为什么先看它 | 回测基准 |
+|---|---|---|
+| **跨日汇总 AUC** | 每天 30~40 只，20 天就有 700 个观测，最快暴露排序退化 | P(涨停) 0.7335 |
+| **校准**（说 60% 实际多少） | 概率是主要交付物，偏了就整个不可读 | 各档偏差 2pp 内 |
+| Brier | 比「直接报基准率」还差就说明模型没用 | 需低于基准率常数解 |
+| Top-K 命中率 | 最直观，但每天只 1 个观测，噪声极大 | Top1 59.8% / Top3 50.1% |
+
+**不要过早下结论**——这是这一节最该记住的一句：
+
+| 想检出多大下滑 | 需要多少个交易日 |
+|---|---|
+| 59.8% → 44.8%（-15pp） | **67 天** |
+| 59.8% → 49.8%（-10pp） | **151 天** |
+
+因为每天只有 1 个 Top1 观测。跑满 20 天，能检出的最小下滑是 27pp——
+也就是说，**头一个月里 Top1 命中率从 60% 掉到 35% 都还在噪声内**。
+这个阶段只看三件硬故障：数据没补上、预测全是极端值、候选数长期为 0。
+
+| 阶段 | 该干什么 |
+|---|---|
+| 第 1 个月 | 只查硬故障，性能不下结论 |
+| 第 2~3 个月 | 看 AUC 与校准是否漂移，Top-K 仅作参考 |
+| 满 3 个月（≈60 天） | 可以判断「有没有明显变坏」，仍不能判断「差 3pp」 |
+| 满 6 个月 | 可重训一次，对比新旧模型在同一段实盘样本上的 AUC |
+
+重训原则：**不是为了追近期表现，而是为了确认旧模型没坏。**
+如果新旧模型在实盘样本上 AUC 相差 < 0.01，就别换——换模型本身也是风险。
 
 ### 数据怎么拿（clone 下来第一件事）
 
@@ -163,6 +209,7 @@ git push -u origin feat/xxx
 ./.venv/Scripts/python.exe scripts/19_diagnose_feasibility.py  # 可行性三诊断（持有期/回撤/成本）
 ./.venv/Scripts/python.exe scripts/20_probe_feature_value.py   # 新特征消融（值不值得做）
 ./.venv/Scripts/python.exe scripts/21_update_latest.py         # ★ 每日增量补数（龙虎榜+日线+分钟线+封板）
+./.venv/Scripts/python.exe scripts/23_track_live.py            # ★ 实盘验证：存档预测 vs 事后实际
 ./.venv/Scripts/python.exe scripts/09_nightly.py --minutes 470  # 夜间补数调度器（幂等、带锁）
 ```
 

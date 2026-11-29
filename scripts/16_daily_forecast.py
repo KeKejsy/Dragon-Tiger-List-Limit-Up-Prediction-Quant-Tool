@@ -325,10 +325,17 @@ def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
     render_day(got, f"{day.date()} 盘后预测 · T+1 交易日 {nxt}", log, top)
 
     # 存档：这是唯一事后补不回来的东西（模型衰减只能靠它判断）
+    # 必须存「排序分数」和「当日口径」，否则事后验证复现不了生产排序，
+    # 也分不清哪些天是极端日回退、哪些是正常全池 —— 混在一起算命中率会失真。
     keep = [c for c in ("代码", "名称", "上榜日", "收盘价", "f_pct_chg", "p_zt_streak",
-                        "s_is_zt", "s_seal_ratio", "p_limit_cal", "p_5pct_cal",
-                        "pred_gap") if c in got.columns]
+                        "s_is_zt", "p_is_zt", "s_seal_ratio", "s_5pct",
+                        "p_limit_cal", "p_5pct_cal", "pred_gap",
+                        "in_core_pool") if c in got.columns]
     rec = got[keep].copy()
+    rec["rank"] = rec["s_5pct"].rank(ascending=False, method="first").astype(int)
+    rec["n_candidates"] = len(rec)
+    rec["extreme"] = int(extreme)
+    rec["pool_mode"] = "core_only" if core_only else ("auto_fallback" if extreme else "full")
     rec["生成时间"] = pd.Timestamp.now().floor("s")
     rec["训练截止"] = deploy["cutoff"]
     hist_fp = Path("data/processed/forecast_history.parquet")
