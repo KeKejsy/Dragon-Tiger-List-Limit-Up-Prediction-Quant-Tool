@@ -198,6 +198,30 @@ def main() -> None:
     log.append("    AUC 是这里最灵敏的指标：每天 30 只 × 20 天就有 600 个观测，")
     log.append("    比只看 Top1（每天 1 个观测）能早得多地发现排序变差。")
 
+    # ---- B2 样本来源：真落盘 vs 事后补跑 ----
+    # 这一段的用途很明确：补跑出来的结果本质是回测。如果两者能对上，
+    # 说明补跑可以当参考；如果差很多，说明补跑不可信（口径漂移或未来函数）。
+    if "backfilled" in done.columns:
+        bf = done["backfilled"].fillna(0).astype(int)
+        n_real = done.loc[bf == 0, "上榜日"].nunique()
+        n_bf = done.loc[bf == 1, "上榜日"].nunique()
+        log.append(f"\n=== B2 样本来源 ===")
+        log.append(f"  真落盘 {n_real} 天 / 事后补跑 {n_bf} 天")
+        if n_real and n_bf:
+            for tag, mask in (("真落盘", bf == 0), ("补跑  ", bf == 1)):
+                sub = done[mask]
+                d2 = per_day(sub)
+                log.append(f"    {tag}: Top1 涨停 {d2['Top1涨停'].mean()*100:5.1f}% "
+                           f"（{len(d2)} 天）| AUC {auc(sub['y_limit'], sub['s_5pct']):.4f}")
+            if n_real < 20:
+                log.append(f"    真落盘只有 {n_real} 天，**无法对照**。想让补跑结论站得住，")
+                log.append("    至少要先积累 20 天真落盘样本当基准。")
+            else:
+                log.append("    两者接近 → 补跑可以当参考；差很多 → 补跑不可信。")
+        elif n_bf and not n_real:
+            log.append("  ⚠️ 当前**全部是补跑样本**，这些数字等价于一次回测，")
+            log.append("     不是前瞻验证 —— 它证明不了模型没有偷看未来。")
+
     # ---- C 校准 ----
     log.append("\n=== C 校准：说 60% 的那批，实际是多少 ===")
     log.append("P(涨停)")

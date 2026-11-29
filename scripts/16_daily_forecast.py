@@ -382,13 +382,16 @@ def _finish_forecast(got: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
 
 
 def backfill_predict(df: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
-                     feats: list[str], log: list[str], days: int = 20) -> None:
+                     feats: list[str], log: list[str],
+                     days: int | None = 20) -> None:
     """补跑漏掉的预测。
 
     事后补跑之所以成立：模型是固定的末折模型（训练截止 2025-12-18），
     特征全部是 T 日盘后可得，LightGBM 预测又是确定性的 ——
     所以重算出来的分数与当天跑完全一致。
     存档里标 backfilled=1，验证时可以和真正当天落盘的样本分开统计。
+
+    days=None 表示从存档最后一天一直补到数据集最后一天（不限跨度）。
     """
     hist_fp = Path("data/processed/forecast_history.parquet")
     have: set[str] = set()
@@ -397,9 +400,28 @@ def backfill_predict(df: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
         h["上榜日"] = pd.to_datetime(h["上榜日"])
         have = set(h["上榜日"].dt.strftime("%Y-%m-%d").unique())
 
-    alld = sorted(df["上榜日"].dt.strftime("%Y-%m-%d").unique())[-days:]
+    alld_all = sorted(df["上榜日"].dt.strftime("%Y-%m-%d").unique())
+    if days is None:
+        # 只补「存档最后一天之后」的缺口。注意存档里可能有一个比数据集更新的
+        # 日期（main 刚跑过 forecast_latest，把今天写进去了），要把它排除掉，
+        # 否则会误判成无缺口；也不能用 max(have) 直接当起点。
+        in_range = sorted(have & set(alld_all))
+        if in_range:
+            alld = [d for d in alld_all if d > in_range[-1]]
+        else:
+            # 存档里只有待定那天（或空），没法判断"漏了多久"。
+            # 默认回看一年，别一上来就把 2020 年以来的 1668 天全补一遍。
+            alld = alld_all[-250:]
+            log.append("  存档里没有可比的历史预测，默认回看最近 250 个交易日"
+                       "（要更多请用 --backfill N）")
+        log.append(f"\n=== 补跑预测：从 {alld[0] if alld else '-'} 起，"
+                   f"共 {len(alld)} 天待检查 ===")
+    else:
+        alld = alld_all[-days:]
+        log.append(f"\n=== 补跑预测：最近 {len(alld)} 个交易日里缺 "
+                   f"{sum(1 for d in alld if d not in have)} 天 ===")
+
     todo = [d for d in alld if d not in have]
-    log.append(f"\n=== 补跑预测：最近 {len(alld)} 个交易日里缺 {len(todo)} 天 ===")
     if not todo:
         log.append("  无缺口，不需要补。")
         return
@@ -410,7 +432,8 @@ def backfill_predict(df: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
             continue
         log.extend(forecast_latest(oos, deploy, feats, 5, pend_df=sub,
                                    backfilled=1, quiet=True))
-    log.append(f"  已补 {len(todo)} 天：{', '.join(todo)}")
+    log.append(f"  已补 {len(todo)} 天：{todo[0]} ~ {todo[-1]}")
+    log.append("  补跑样本在存档里标 backfilled=1，验证时可与真落盘样本分开看。")
 
 
 def main():
@@ -422,8 +445,10 @@ def main():
                     help="不预测最新待定日（只跑回测）")
     ap.add_argument("--core-only", action="store_true",
                     help="只保留核心池（单日涨幅榜+三日涨幅榜），旧口径对照")
-    ap.add_argument("--backfill", type=int, default=0, metavar="N",
-                    help="补跑最近 N 个交易日里漏掉的预测（默认 0 = 不补）")
+    ap.add_argument("--backfill", type=int, nargs="?", const=-1, default=0,
+                    metavar="N",
+                    help="补跑漏掉的预测：不加数字=补全部缺口，加数字=只补最近 N 天"
+                         "（默认 0 = 不补）")
     args = ap.parse_args()
 
     log = ["=== 每日预测：T+1 涨停 / ≥5% 概率 ==="]
@@ -508,8 +533,9 @@ def main():
                                    core_only=args.core_only))
 
     # ---------------- 补跑：把漏掉的交易日按同一口径重算并存档 ----------------
-    if args.backfill > 0:
-        backfill_predict(df, oos, deploy, feats, log, days=args.backfill)
+    if args.backfill:
+        backfill_predict(df, oos, deploy, feats, log,
+                         days=None if args.backfill < 0 else args.backfill)
 
     REPORT.write_text("\n".join(log), encoding="utf-8")
     print("\n".join(log))
