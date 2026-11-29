@@ -428,6 +428,15 @@ def backfill_predict(df: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
         log.append(f"\n=== 补跑预测：最近 {len(alld)} 个交易日里缺 "
                    f"{sum(1 for d in alld if d not in have)} 天 ===")
 
+    # 只补模型训练截止之后的日子。截止之前的样本模型是「见过」的，
+    # 补出来的分数属于样本内，系统性偏高，拿去当验证结论就是自欺欺人。
+    cutoff = pd.Timestamp(deploy["cutoff"])
+    n_before = len(alld)
+    alld = [d for d in alld if pd.Timestamp(d) > cutoff]
+    if n_before > len(alld):
+        log.append(f"  跳过 {n_before - len(alld)} 天：在训练截止 {deploy['cutoff']} 之前，"
+                   "补跑属于样本内（分数虚高），不能当验证用。")
+
     todo = [d for d in alld if d not in have]
     if not todo:
         log.append("  无缺口，不需要补。")
