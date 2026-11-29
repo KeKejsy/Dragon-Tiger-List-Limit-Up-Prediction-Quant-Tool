@@ -23,8 +23,8 @@ echo [3/5] rebuild dataset
 if errorlevel 1 goto err
 
 echo.
-echo [4/5] forecast
-.venv\Scripts\python.exe scripts\16_daily_forecast.py
+echo [4/5] forecast + backfill missing days
+.venv\Scripts\python.exe scripts\16_daily_forecast.py --backfill
 if errorlevel 1 goto err
 
 echo.
