@@ -170,6 +170,10 @@ python3.13 -m venv .venv                  # macOS / Linux
 
 输出 `data/processed/live_track_report.txt` 和逐日明细 `live_track_detail.csv`。
 
+同时会在项目根目录重写一份人读版 **`Daily Situation.md`**：一天一节、最新在最上面，
+每节列出当时给的预测和事后真实结果，并标明「补跑」「极端日」「真落盘」。
+`daily.bat` 第 5 步会跑，补跑漏掉的日子也会自动出现在里面。
+
 **看什么，按灵敏度从高到低**：
 
 | 指标 | 为什么先看它 | 回测基准 |

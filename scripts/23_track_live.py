@@ -21,6 +21,7 @@ HIST = ROOT / "data/processed/forecast_history.parquet"
 DATA = ROOT / "data/processed/dataset_v1.parquet"
 OUT = ROOT / "data/processed/live_track_report.txt"
 DETAIL = ROOT / "data/processed/live_track_detail.csv"
+MD = ROOT / "Daily Situation.md"
 
 # 回测基准（2023-2026 样本外，938 天）。实盘偏离这些数就要警惕。
 BACKTEST = {"top1_limit": 0.598, "top3_limit": 0.501, "top1_5pct": 0.650,
@@ -74,7 +75,7 @@ def auc(y: np.ndarray, s: np.ndarray) -> float:
 def load(exclude_extreme: bool) -> tuple[pd.DataFrame, list[str]]:
     log: list[str] = []
     if not HIST.exists():
-        return pd.DataFrame(), ["还没有任何预测存档，先跑一次 16_daily_forecast.py"]
+        return pd.DataFrame(), pd.DataFrame(), ["还没有任何预测存档，先跑一次 16_daily_forecast.py"]
 
     hist = pd.read_parquet(HIST)
     hist["上榜日"] = pd.to_datetime(hist["上榜日"])
@@ -99,7 +100,7 @@ def load(exclude_extreme: bool) -> tuple[pd.DataFrame, list[str]]:
     if len(pend):
         ds = sorted(pend["上榜日"].dt.strftime("%Y-%m-%d").unique())
         log.append(f"待出结果 {len(pend):,} 行（{', '.join(ds)}）—— 次日收盘后才会进数据集")
-    return done, log
+    return done, m, log
 
 
 def per_day(d: pd.DataFrame) -> pd.DataFrame:
@@ -143,17 +144,145 @@ def calibrate_table(d: pd.DataFrame, prob: str, label: str) -> pd.DataFrame:
     return g.round(1)
 
 
+WEEK = "一二三四五六日"
+
+
+def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5) -> None:
+    """生成 Daily Situation.md：每天一节，最新的一天在最上面。
+
+    给人看的，不是给程序看的。所以每节只列 Top N，把「当时的预测」
+    和「事后真实」并排放，一眼能看出中没中。
+    补跑的日子也必须出现 —— 但会标出来，免得当成当时真给的预测。
+    """
+    now = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
+    L: list[str] = ["# Daily Situation", ""]
+    L.append("> 每天一条：当时给的预测 + 事后真实结果。**最新的一天在最上面。**")
+    L.append("> 由 `scripts/23_track_live.py` 生成，`daily.bat` 第 5 步会跑；"
+             "补跑漏掉的日子也会自动出现，并标注「补跑」。")
+    L.append(f"> 最后更新：{now}")
+    L.append("")
+
+    if not len(allm):
+        L.append("_还没有任何预测记录。先跑一次 `16_daily_forecast.py`。_")
+        path.write_text("\n".join(L) + "\n", encoding="utf-8", newline="\n")
+        return
+
+    ev = allm[allm["y_limit"].notna()]
+    n_day = ev["上榜日"].nunique()
+    pend_day = allm[allm["y_limit"].isna()]["上榜日"].nunique()
+
+    # ---- 总览 ----
+    L.append("## 总览")
+    L.append("")
+    L.append("| 项目 | 值 |")
+    L.append("|---|---|")
+    L.append(f"| 已评估 | {n_day} 个交易日 |")
+    if n_day:
+        d1 = per_day(ev)
+        k1 = int(d1["Top1涨停"].sum())
+        lo, hi = wilson(k1, n_day)
+        L.append(f"| Top1 涨停率 | **{k1 / n_day * 100:.1f}%**（{k1}/{n_day}）"
+                 f"　95%CI [{lo * 100:.0f}, {hi * 100:.0f}]｜回测 59.8% |")
+        L.append(f"| Top3 涨停率 | {d1['Top3涨停率'].mean() * 100:.1f}%｜回测 50.1% |")
+        L.append(f"| 当日基准率 | {d1['基准涨停率'].mean() * 100:.1f}%｜回测 24.9% |")
+        L.append(f"| 跨日 AUC | {auc(ev['y_limit'], ev['s_5pct']):.4f}｜回测 0.7335 |")
+        if "backfilled" in ev.columns:
+            bf = ev["backfilled"].fillna(0).astype(int)
+            L.append(f"| 样本来源 | 真落盘 {ev.loc[bf == 0, '上榜日'].nunique()} 天"
+                     f" / 补跑 {ev.loc[bf == 1, '上榜日'].nunique()} 天 |")
+    if pend_day:
+        L.append(f"| 待出结果 | {pend_day} 天 |")
+    L.append("")
+    if n_day:
+        bf = (ev["backfilled"].fillna(0).astype(int)
+              if "backfilled" in ev.columns else pd.Series(0, index=ev.index))
+        n_real = ev.loc[bf == 0, "上榜日"].nunique()
+        n_bf = ev.loc[bf == 1, "上榜日"].nunique()
+        if n_bf and not n_real:
+            L.append("> **注意：以下全部是事后补跑，等价于一次回测，不是前瞻验证。**")
+            L.append("> 它能说明「最近这段行情模型还灵不灵」，不能证明模型没偷看未来。")
+            L.append("")
+        elif n_real < 20:
+            L.append(f"> 真落盘只有 {n_real} 天，对照样本不足；"
+                     f"补跑 {n_bf} 天只能当参考。")
+            L.append("")
+    if n_day < 20:
+        L.append(f"> 已评估 {n_day} 天，**样本太少，任何命中率波动都在噪声里**。"
+                 "要检出 15pp 的下滑需要 67 个交易日。")
+        L.append("")
+
+    # ---- 逐日，最新在上 ----
+    for d in sorted(allm["上榜日"].unique(), reverse=True):
+        g = allm[allm["上榜日"] == d].sort_values("s_5pct", ascending=False)
+        ts = pd.Timestamp(d)
+        has = g["y_limit"].notna().any()
+        L.append("---")
+        L.append("")
+        L.append(f"## {ts.date()}（周{WEEK[ts.weekday()]}）· "
+                 + ("已评估" if has else "待出结果"))
+        L.append("")
+
+        meta = [f"候选 {len(g)} 只"]
+        if "pool_mode" in g.columns and pd.notna(g["pool_mode"].iloc[0]):
+            pm = str(g["pool_mode"].iloc[0])
+            meta.append({"full": "全池", "core_only": "核心池",
+                         "auto_fallback": "核心池（极端日回退）"}.get(pm, pm))
+        if "extreme" in g.columns and int(g["extreme"].fillna(0).iloc[0]):
+            meta.append("极端日")
+        if "backfilled" in g.columns and int(g["backfilled"].fillna(0).iloc[0]):
+            meta.append("**补跑（事后重算，非当时预测）**")
+        L.append("　·　".join(meta))
+        L.append("")
+        L.append("| # | 代码 | 名称 | P(涨停) | P(≥5%) | 预期开盘 | 实际 |")
+        L.append("|---|---|---|---|---|---|---|")
+        for i, (_, r) in enumerate(g.head(top).iterrows(), 1):
+            nm = str(r.get("名称", ""))[:6]
+            if pd.isna(r.get("y_limit")):
+                real = "—"
+            elif int(r["y_limit"]) == 1:
+                real = f"**涨停 {r['ret_t1']:+.1f}%**"
+            else:
+                real = f"{r['ret_t1']:+.1f}%"
+            gap = r.get("pred_gap", np.nan)
+            gap_s = "—" if pd.isna(gap) else f"{gap:+.1f}%"
+            L.append(f"| {i} | {r['代码']} | {nm} | {r['p_limit_cal'] * 100:.0f}% "
+                     f"| {r['p_5pct_cal'] * 100:.0f}% | {gap_s} | {real} |")
+        if len(g) > top:
+            L.append("")
+            L.append(f"（其余 {len(g) - top} 只未列出，完整明细见 `live_track_detail.csv`）")
+        L.append("")
+
+        t1 = g.iloc[0]
+        if pd.isna(t1["y_limit"]):
+            L.append("**待出结果** —— 下一交易日收盘后再跑一次 `daily.bat` 就会填上。")
+        else:
+            hit = "命中" if int(t1["y_limit"]) == 1 else "未中"
+            L.append(f"**Top1 {hit}**：{t1.get('名称', '')}　预测 "
+                     f"{t1['p_limit_cal'] * 100:.0f}% → 实际 {t1['ret_t1']:+.1f}%"
+                     f"　·　Top3 涨停 {int(g.head(3)['y_limit'].sum())}/3"
+                     f"　·　当日 {len(g)} 只里 {int(g['y_limit'].sum())} 只涨停")
+        L.append("")
+
+    L.append("---")
+    L.append("")
+    L.append(f"_由 `scripts/23_track_live.py` 自动生成于 {now}。"
+             "原始明细：`data/processed/live_track_detail.csv`_")
+    path.write_text("\n".join(L) + "\n", encoding="utf-8", newline="\n")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--exclude-extreme", action="store_true",
                     help="剔除极端日（全池外推被判定的那些天）")
     args = ap.parse_args()
 
-    done, log = load(args.exclude_extreme)
+    done, allm, log = load(args.exclude_extreme)
     log.insert(0, "=== 实盘跟踪：存档预测 vs 事后实际 ===")
 
     if not len(done):
         log.append("\n还没有可评估的交易日。等下一交易日收盘、跑完 21→03→05 之后再来看。")
+        write_markdown(allm, MD)
+        log.append(f"人读版已更新 → {MD}")
         text = "\n".join(log)
         OUT.write_text(text, encoding="utf-8", newline="\n")
         print(text)
@@ -264,7 +393,9 @@ def main() -> None:
         log.append(f"  极端日 Top1 涨停率 {sub['Top1涨停'].mean()*100:.1f}%"
                    f" vs 正常日 {day[day['极端日']==0]['Top1涨停'].mean()*100 if n_ex<n_day else float('nan'):.1f}%")
 
+    write_markdown(allm, MD)
     log.append(f"\n明细已存 → {DETAIL}")
+    log.append(f"人读版已更新 → {MD}")
     text = "\n".join(log)
     OUT.write_text(text, encoding="utf-8", newline="\n")
     print(text)

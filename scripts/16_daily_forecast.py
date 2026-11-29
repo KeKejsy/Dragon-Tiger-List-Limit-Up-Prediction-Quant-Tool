@@ -372,10 +372,17 @@ def _finish_forecast(got: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
     hist_fp = Path("data/processed/forecast_history.parquet")
     if hist_fp.exists():
         old = pd.read_parquet(hist_fp)
+        # 同一天整批替换，不能只按 (代码, 上榜日) 去重：
+        # 极端日回退会改变候选集合，去重只会覆盖重叠的那几只，上一次多出来的
+        # 股票会留在存档里，算命中率时混进不该出现的样本（2026-11-27 实测：
+        # 25 行旧口径 + 4 行回退后的记录并存，被当成 29 只候选）。
+        old = old[pd.to_datetime(old["上榜日"]).dt.normalize() != pd.Timestamp(day).normalize()]
         allr = pd.concat([old, rec], ignore_index=True)
     else:
         allr = rec
     allr = allr.drop_duplicates(subset=["代码", "上榜日"], keep="last")
+    allr = allr.sort_values(["上榜日", "rank"] if "rank" in allr.columns else ["上榜日"],
+                            kind="mergesort").reset_index(drop=True)
     allr.to_parquet(hist_fp, index=False)
     log.append(f"\n预测已存档 → {hist_fp}（累计 {len(allr):,} 行）")
     return log
