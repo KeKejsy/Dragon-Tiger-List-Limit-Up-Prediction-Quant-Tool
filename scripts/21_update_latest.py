@@ -143,10 +143,20 @@ def step_lhb(days: int, backfill: int, log: list) -> tuple[set[str], list[str]]:
                 hit = int((merged["上榜日"].dt.strftime("%Y-%m-%d") == d).sum())
                 log.append(f"    {d}: 上榜 {hit} 条")
 
-    # 目标永远是「主表最后 backfill 个交易日」，与本次是否新增无关
+    # 回填目标 = 最近 backfill 个交易日 ∪ 本次新拉到的所有交易日。
+    # 只取「最近 backfill 天」是不够的：漏跑 5 天再补时，中间 3 天的股票不会进
+    # codes，日线和分钟线就停在上榜日之前，05 重建时那几天的样本会因缺 T 日
+    # 数据被整行丢掉 —— 数据看着补上了，实际少了几天样本。
     merged["上榜日"] = pd.to_datetime(merged["上榜日"])
     all_days = sorted(merged["上榜日"].dt.strftime("%Y-%m-%d").unique())
-    target = all_days[-backfill:]
+    # new 是「拉回来的」，含大量重复；只有 old 里没有的日期才算真漏跑。
+    old_days = set(old["上榜日"].dt.strftime("%Y-%m-%d").unique())
+    new_days = sorted({d for d in new["上榜日"].dt.strftime("%Y-%m-%d").unique()
+                       if d not in old_days}) if not new.empty else []
+    target = sorted(set(all_days[-backfill:]) | set(new_days))
+    if len(new_days) > backfill:
+        log.append(f"  检测到漏跑：本次新增 {len(new_days)} 个交易日，"
+                   f"回填范围由 {backfill} 天扩大到 {len(target)} 天")
     # 注意：merged["上榜日"] 是 datetime64，拿字符串 isin 永远匹配不上
     sub = merged[merged["上榜日"].dt.strftime("%Y-%m-%d").isin(target)]
     codes = set(sub["代码"].unique())
@@ -408,7 +418,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=6, help="回溯自然日数（默认 6）")
     ap.add_argument("--backfill-days", type=int, default=2,
-                    help="回填最近 N 个交易日（默认 2，够覆盖上一个交易日）")
+                    help="至少回填最近 N 个交易日（默认 2）；检测到漏跑会自动扩大到全部缺口")
     ap.add_argument("--skip-minute", action="store_true", help="跳过分钟线（快速试跑）")
     ap.add_argument("--skip-daily", action="store_true", help="跳过日线")
     args = ap.parse_args()

@@ -208,7 +208,11 @@ def main() -> None:
     base = float(done["y_limit"].mean())
     brier_base = float(np.mean((base - done["y_limit"]) ** 2))
     log.append(f"\nBrier {brier:.4f}（把全池基准率 {base*100:.1f}% 当常数猜是 {brier_base:.4f}）")
-    log.append("Brier 比基准还差 → 概率不如直接报历史基准率，别当频率用。")
+    if brier < brier_base:
+        log.append(f"  优于基准 {(brier_base - brier) / brier_base * 100:.1f}%，"
+                   "概率里确实有信息量（Brier 越小越好）。")
+    else:
+        log.append("  **比基准还差** → 概率不如直接报历史基准率，别当频率用。")
 
     # ---- D 能不能下结论 ----
     log.append("\n=== D 现在能不能说「模型坏了」 ===")

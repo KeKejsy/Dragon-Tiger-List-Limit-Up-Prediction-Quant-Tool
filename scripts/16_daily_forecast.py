@@ -251,14 +251,31 @@ def render_day(day_all: pd.DataFrame, header: str, log: list[str], top: int = 15
 
 
 def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
-                    top: int, core_only: bool = False) -> list[str]:
+                    top: int, core_only: bool = False,
+                    pend_df: pd.DataFrame | None = None,
+                    backfilled: int = 0, quiet: bool = False) -> list[str]:
     """预测「T+1 还没发生」的最新上榜日，并把预测存档。
 
     校准口径与回测严格一致：
       P(涨停) 二分类 → 用 2026 年之前全部样本外预测拟合 isotonic
       P(≥5%)  排序分 → 只用 2025 年（上一年）拟合，因为它随模型版本平移
+
+    pend_df / backfilled / quiet 是给「补跑」用的：传一个指定日期的样本进来，
+    就能把那天漏掉的预测按同一套口径重算并存档。
     """
     log: list[str] = []
+    if pend_df is not None:
+        pend = pend_df.copy()
+        if core_only and "in_core_pool" in pend.columns:
+            pend = pend[pend["in_core_pool"] == 1]
+        if not len(pend):
+            return log
+        pend["上榜日"] = pd.to_datetime(pend["上榜日"])
+        day = pend["上榜日"].max()
+        got = predict_pending(pend, deploy, feats)
+        return _finish_forecast(got, oos, deploy, top, log, day,
+                                core_only, backfilled, quiet)
+
     fp = Path(PENDING)
     if not fp.exists():
         return log
@@ -270,6 +287,15 @@ def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
     pend["上榜日"] = pd.to_datetime(pend["上榜日"])
     day = pend["上榜日"].max()
     got = predict_pending(pend, deploy, feats)
+    return _finish_forecast(got, oos, deploy, top, log, day,
+                            core_only, backfilled, quiet)
+
+
+def _finish_forecast(got: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
+                     top: int, log: list[str], day,
+                     core_only: bool, backfilled: int, quiet: bool) -> list[str]:
+    """极端日自检 → 校准 → 渲染 → 存档。实时预测和事后补跑共用这一段，
+    保证两条路径的概率口径完全一致。"""
 
     # ---- 极端日自检 ----
     # 2026-11-27 的教训：指数暴涨让龙虎榜「涨幅偏离7%」清零（涨停 10% 减上证 3.73%
@@ -313,16 +339,20 @@ def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
         got["p_5pct_cal"] = got["p_5pct_bin"]
 
     nxt = (day + pd.tseries.offsets.BDay(1)).date()
-    log.append(f"\n\n{'#'*74}")
-    log.append(f"#  最新盘后预测  {day.date()} 龙虎榜 → 下一交易日 {nxt}")
-    log.append(f"#  模型：末折（训练截止 {deploy['cutoff']}，{deploy['n_train']:,} 条），"
-               f"与 2026 全年回测同一口径")
     scope = "核心池 · 极端日自动回退" if extreme else "全部上榜股"
-    log.append(f"#  候选 {len(got)} 只 · {scope}（已剔 ST / 次新）")
-    log.append(f"#  校准：P(涨停) 用 2026 前样本外拟合，P(≥5%) 用 2025 年拟合"
-               f"（{'均已校准' if ok_lim and ok5 else '部分未校准，已标注'}）")
-    log.append(f"{'#'*74}")
-    render_day(got, f"{day.date()} 盘后预测 · T+1 交易日 {nxt}", log, top)
+    if quiet:
+        log.append(f"  {day.date()} 候选 {len(got)} 只 · {scope} · "
+                   f"Top1 预测 {got.sort_values('s_5pct', ascending=False)['p_limit_cal'].iloc[0]*100:.0f}%")
+    else:
+        log.append(f"\n\n{'#'*74}")
+        log.append(f"#  最新盘后预测  {day.date()} 龙虎榜 → 下一交易日 {nxt}")
+        log.append(f"#  模型：末折（训练截止 {deploy['cutoff']}，{deploy['n_train']:,} 条），"
+                   f"与 2026 全年回测同一口径")
+        log.append(f"#  候选 {len(got)} 只 · {scope}（已剔 ST / 次新）")
+        log.append(f"#  校准：P(涨停) 用 2026 前样本外拟合，P(≥5%) 用 2025 年拟合"
+                   f"（{'均已校准' if ok_lim and ok5 else '部分未校准，已标注'}）")
+        log.append(f"{'#'*74}")
+        render_day(got, f"{day.date()} 盘后预测 · T+1 交易日 {nxt}", log, top)
 
     # 存档：这是唯一事后补不回来的东西（模型衰减只能靠它判断）
     # 必须存「排序分数」和「当日口径」，否则事后验证复现不了生产排序，
@@ -338,6 +368,7 @@ def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
     rec["pool_mode"] = "core_only" if core_only else ("auto_fallback" if extreme else "full")
     rec["生成时间"] = pd.Timestamp.now().floor("s")
     rec["训练截止"] = deploy["cutoff"]
+    rec["backfilled"] = int(backfilled)
     hist_fp = Path("data/processed/forecast_history.parquet")
     if hist_fp.exists():
         old = pd.read_parquet(hist_fp)
@@ -350,6 +381,38 @@ def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
     return log
 
 
+def backfill_predict(df: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
+                     feats: list[str], log: list[str], days: int = 20) -> None:
+    """补跑漏掉的预测。
+
+    事后补跑之所以成立：模型是固定的末折模型（训练截止 2025-12-18），
+    特征全部是 T 日盘后可得，LightGBM 预测又是确定性的 ——
+    所以重算出来的分数与当天跑完全一致。
+    存档里标 backfilled=1，验证时可以和真正当天落盘的样本分开统计。
+    """
+    hist_fp = Path("data/processed/forecast_history.parquet")
+    have: set[str] = set()
+    if hist_fp.exists():
+        h = pd.read_parquet(hist_fp)
+        h["上榜日"] = pd.to_datetime(h["上榜日"])
+        have = set(h["上榜日"].dt.strftime("%Y-%m-%d").unique())
+
+    alld = sorted(df["上榜日"].dt.strftime("%Y-%m-%d").unique())[-days:]
+    todo = [d for d in alld if d not in have]
+    log.append(f"\n=== 补跑预测：最近 {len(alld)} 个交易日里缺 {len(todo)} 天 ===")
+    if not todo:
+        log.append("  无缺口，不需要补。")
+        return
+
+    for d in todo:
+        sub = df[df["上榜日"].dt.strftime("%Y-%m-%d") == d].copy()
+        if not len(sub):
+            continue
+        log.extend(forecast_latest(oos, deploy, feats, 5, pend_df=sub,
+                                   backfilled=1, quiet=True))
+    log.append(f"  已补 {len(todo)} 天：{', '.join(todo)}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", default=None, help="输出该交易日的预测表")
@@ -359,6 +422,8 @@ def main():
                     help="不预测最新待定日（只跑回测）")
     ap.add_argument("--core-only", action="store_true",
                     help="只保留核心池（单日涨幅榜+三日涨幅榜），旧口径对照")
+    ap.add_argument("--backfill", type=int, default=0, metavar="N",
+                    help="补跑最近 N 个交易日里漏掉的预测（默认 0 = 不补）")
     args = ap.parse_args()
 
     log = ["=== 每日预测：T+1 涨停 / ≥5% 概率 ==="]
@@ -441,6 +506,10 @@ def main():
     if not args.no_pending:
         log.extend(forecast_latest(oos, deploy, feats, args.top,
                                    core_only=args.core_only))
+
+    # ---------------- 补跑：把漏掉的交易日按同一口径重算并存档 ----------------
+    if args.backfill > 0:
+        backfill_predict(df, oos, deploy, feats, log, days=args.backfill)
 
     REPORT.write_text("\n".join(log), encoding="utf-8")
     print("\n".join(log))
