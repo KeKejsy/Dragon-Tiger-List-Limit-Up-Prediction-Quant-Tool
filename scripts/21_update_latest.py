@@ -79,13 +79,15 @@ def bs_code(code: str) -> str:
 
 
 # ---------------------------------------------------------------- A 龙虎榜
-def trade_needs(all_days: list[str], lookback: int = 15) -> tuple[set[str], list[str]]:
+def trade_needs(all_days: list[str], lookback: int = 130) -> tuple[set[str], list[str]]:
     """最近触发买点的股票，以及它们的日线还要补到哪一天（T+2）。
 
     T+2 用上榜日序列往后数两天。序列末尾（T+2 还没发生）就跳过 ——
     否则 target_end 会被推到未来，逼着每只票都白发一次请求。
 
-    限制在最近 lookback 个交易日：买点的 T+2 最多隔两天，更早的不必再管。
+    lookback 默认 130 个交易日（约半年）：这样「半年才跑一次」时，中间每一天
+    的买点都能追溯回来。买点一年才四五十笔，130 天最多挑出三四十只，
+    多花十几秒，换来的是漏跑多久都不会丢结算。
     """
     if not HIST.exists():
         return set(), []
@@ -207,7 +209,7 @@ def step_lhb(days: int, backfill: int, log: list) -> tuple[set[str], list[str]]:
         codes |= bt_codes
         target = sorted(set(target) | set(bt_days))
         need = "/".join(bt_days) if bt_days else "T+2 未到，只补到最新"
-        log.append(f"  买点补数：{len(bt_codes)} 只，日线补到 {need}")
+        log.append(f"  买点补数（近半年窗口）：{len(bt_codes)} 只，日线补到 {need}")
     return codes, target
 
 
