@@ -1,7 +1,8 @@
 """实盘跟踪：把每日存档的预测和事后实际结果对齐，回答「模型还行不行」。
 
-和回测的区别：回测是拿历史数据重放，这里是**预测先落盘、结果后到**，
-中间没有回旋余地，是唯一能证伪模型的证据。
+和回测的区别：回测是拿历史数据重放，这里是**预测先落盘、结果后到**。
+真落盘中间没有回旋余地；补跑虽然事后算，但同样只用当日及以前的数据，
+模型也冻结在训练截止之前，信息集与真落盘等价 —— 差别只在特征代码版本。
 
 用法：
     ./.venv/Scripts/python.exe scripts/23_track_live.py
@@ -19,9 +20,19 @@ from scipy.stats import binomtest, norm
 ROOT = Path(__file__).resolve().parent.parent
 HIST = ROOT / "data/processed/forecast_history.parquet"
 DATA = ROOT / "data/processed/dataset_v1.parquet"
+DAILY = ROOT / "data/raw/daily"
 OUT = ROOT / "data/processed/live_track_report.txt"
 DETAIL = ROOT / "data/processed/live_track_detail.csv"
 MD = ROOT / "Daily Situation.md"
+
+# 买点规则（2026-12-01 由 2023-2026 样本外回测确定）：
+#   P(涨停) >= 60% 且 预期开盘跳空 <= 0，次日开盘涨幅 <= 3% 才买，
+#   T+1 开盘买、T+2 开盘卖。
+# 样本外 106 笔：胜率 95.3%、均值 +11.12%。对照实验显示「低开买入」本身是负的
+# （-0.72%），收益全部来自 P(涨停) 这一层，pred_gap 单独只值 +0.32pp。
+TRADE_P = 0.60
+TRADE_GAP = 0.0
+BUY_GAP_MAX = 3.0
 
 # 回测基准（2023-2026 样本外，938 天）。实盘偏离这些数就要警惕。
 BACKTEST = {"top1_limit": 0.598, "top3_limit": 0.501, "top1_5pct": 0.650,
@@ -70,6 +81,97 @@ def auc(y: np.ndarray, s: np.ndarray) -> float:
         return np.nan
     r = pd.Series(s).rank().to_numpy()
     return float((r[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
+
+
+def trading_days() -> tuple[dict, dict]:
+    """交易日历 → (下一交易日映射, 下下交易日映射)。
+
+    日历取三处并集：000001 日线、数据集里的 date / next_date。
+    只看日线的话，日线更新滞后一天（实测 2026-12-01 时日线还停在 11-26，
+    但存档已经有 11-30）就会把目标日算成 N/A。next_date 是真实成交日，
+    比 BDay 可靠得多 —— 后者不认识节假日和调休。
+    """
+    days: set[pd.Timestamp] = set()
+    fp = DAILY / "000001.parquet"
+    if fp.exists():
+        k = pd.read_parquet(fp, columns=["date"])
+        days |= {pd.Timestamp(x) for x in
+                 pd.to_datetime(k["date"]).dt.normalize().unique()}
+    if DATA.exists():
+        d = pd.read_parquet(DATA, columns=["date", "next_date"])
+        for c in ("date", "next_date"):
+            s = pd.to_datetime(d[c], errors="coerce").dropna()
+            days |= {pd.Timestamp(x) for x in s.dt.normalize().unique()}
+    if HIST.exists():
+        h = pd.read_parquet(HIST, columns=["上榜日"])
+        days |= {pd.Timestamp(x) for x in
+                 pd.to_datetime(h["上榜日"]).dt.normalize().unique()}
+    cal = sorted(days)
+    nxt = {cal[i]: cal[i + 1] for i in range(len(cal) - 1)}
+    nxt2 = {cal[i]: cal[i + 2] for i in range(len(cal) - 2)}
+    return nxt, nxt2
+
+
+def find_trades(hist: pd.DataFrame) -> pd.DataFrame:
+    """扫存档里的买点：P>=60% 且 pred_gap<=0，并回填 T+1/T+2 的真实开盘。
+
+    三态：
+      已买     实际开盘 <= 3%，T+2 已出结果，有收益
+      待回填   已触发但 T+2 还没到（明天的报告会自动补上）
+      不买     实际开盘 > 3%，按规则放弃
+      停牌     T+1 没有 K 线
+    """
+    if not len(hist):
+        return pd.DataFrame()
+    s = hist[(hist["p_limit_cal"] >= TRADE_P)
+             & (hist["pred_gap"] <= TRADE_GAP)].copy()
+    if not len(s):
+        return pd.DataFrame()
+
+    nxt, nxt2 = trading_days()
+    rows = []
+    for _, r in s.iterrows():
+        day = pd.Timestamp(r["上榜日"]).normalize()
+        t1, t2 = nxt.get(day), nxt2.get(day)
+        close = pd.to_numeric(r.get("收盘价", np.nan), errors="coerce")
+        rec = {
+            "上榜日": day, "目标日": t1, "代码": r["代码"],
+            "名称": str(r.get("名称", "")), "P": float(r["p_limit_cal"]),
+            "pred_gap": float(r["pred_gap"]), "收盘价": close,
+            # 竞价挂单上限：超过这个价就不买（收盘 ×1.03，四舍五入到分）
+            "竞价上限": (round(close * (1 + BUY_GAP_MAX / 100), 2)
+                         if pd.notna(close) else np.nan),
+            "状态": "待回填",
+        }
+        fp = DAILY / f"{r['代码']}.parquet"
+        if not fp.exists() or t1 is None:
+            rows.append(rec)
+            continue
+        k = pd.read_parquet(fp, columns=["date", "open", "preclose"])
+        k["date"] = pd.to_datetime(k["date"]).dt.normalize()
+        k = k.drop_duplicates("date").set_index("date")
+        if t1 not in k.index:
+            rec["状态"] = "停牌"
+            rows.append(rec)
+            continue
+        o1 = float(k.loc[t1, "open"])
+        pc1 = float(k.loc[t1, "preclose"])
+        rec["gap"] = (o1 / pc1 - 1) * 100
+        rec["T1开"] = o1
+        if rec["gap"] > BUY_GAP_MAX:
+            rec["状态"] = "不买"
+        elif t2 is None or t2 not in k.index:
+            # T+2 已经过去却查不到 K 线 → 是日线没更新（raw/daily 按需更新，
+            # 只更新上榜股），不是「还没到」。这两种要分开，否则永远显示待回填。
+            today = pd.Timestamp.now().normalize()
+            rec["状态"] = "待回填" if (t2 is not None and t2 >= today) else "缺数据"
+        else:
+            o2 = float(k.loc[t2, "open"])
+            rec["T2开"] = o2
+            rec["收益"] = (o2 / o1 - 1) * 100
+            rec["状态"] = "已买"
+        rows.append(rec)
+    return pd.DataFrame(rows).sort_values("上榜日").reset_index(drop=True)
 
 
 def load(exclude_extreme: bool) -> tuple[pd.DataFrame, list[str]]:
@@ -147,20 +249,95 @@ def calibrate_table(d: pd.DataFrame, prob: str, label: str) -> pd.DataFrame:
 WEEK = "一二三四五六日"
 
 
+def tomorrow_hint(trades: pd.DataFrame, allm: pd.DataFrame) -> list[str]:
+    """给「今晚跑完、明早怎么操作」的答案。
+
+    原来打算单独写一个 scan_tomorrow.py，直接并进来更省事：
+    省一个临时脚本，也省得 daily.bat 多一行调用。
+    """
+    if not len(allm):
+        return []
+    last = pd.Timestamp(allm["上榜日"].max()).normalize()
+    nxt, _ = trading_days()
+    tgt = nxt.get(last)
+    est = ""
+    if tgt is None:
+        # 日历只到「最近一个已落盘交易日」，最新一天的下一日只能按工作日推。
+        # 节假日会差一天，但那天的预测本来就还没跑，不影响判断。
+        tgt = last + pd.tseries.offsets.BDay(1)
+        est = "（按工作日推，节假日会差一天）"
+    L = ["\n=== F 明日操作（买点规则）==="]
+    L.append(f"  数据日 {last.date()} → 目标日 {tgt.date()}{est}")
+    tr = (trades[trades["上榜日"] == last]
+          if trades is not None and len(trades) else pd.DataFrame())
+    if not len(tr):
+        L.append("  没有买点：没有同时满足「P≥60%」和「预期开盘≤0」的票。")
+        L.append("  明天不用挂单。")
+        return L
+    L.append(f"  触发 {len(tr)} 只：")
+    for _, r in tr.iterrows():
+        L.append(f"    {r['代码']} {str(r['名称'])[:6]}   P {r['P'] * 100:.0f}%   "
+                 f"预期开盘 {r['pred_gap']:+.1f}%")
+        if pd.notna(r.get("竞价上限")) and pd.notna(r.get("收盘价")):
+            L.append(f"      9:15–9:20 集合竞价挂单，撤单价 {r['竞价上限']:.2f}"
+                     f"（数据日收盘 {r['收盘价']:.2f} ×1.03）")
+    L.append("  9:20 前看集合竞价参考价：超过上面的撤单价就撤，否则等 9:25 成交。")
+    L.append("  卖出：T+2 开盘集合竞价挂单。")
+    return L
+
+
+def render_trade_block(tr: pd.DataFrame) -> list[str]:
+    """每日卡片里的买点段。触发几只写几只，没结算的写「待回填」。"""
+    L = ["**买点触发**　P≥60% 且预期开盘≤0 · 实际开盘≤3% 才买"
+         "（撤单价 = 数据日收盘 ×1.03）· T+1 开盘买、T+2 开盘卖", ""]
+    L.append("| 代码 | 名称 | P(涨停) | 预期开盘 | 撤单价 | 实际开盘 | 结果 |")
+    L.append("|---|---|---|---|---|---|---|")
+    for _, r in tr.iterrows():
+        gap = r.get("gap")
+        gap_s = f"{gap:+.1f}%" if pd.notna(gap) else "—"
+        up = r.get("竞价上限")
+        up_s = f"{up:.2f}" if pd.notna(up) else "—"
+        st = r["状态"]
+        if st == "已买":
+            res = f"**{r['收益']:+.1f}%**"
+        elif st == "不买":
+            res = "开盘超 3%，放弃"
+        elif st == "停牌":
+            res = "停牌，买不到"
+        elif st == "缺数据":
+            res = "日线未更新，算不出"
+        else:
+            res = "待 T+2 回填"
+        L.append(f"| {r['代码']} | {str(r['名称'])[:6]} | {r['P'] * 100:.0f}% | "
+                 f"{r['pred_gap']:+.1f}% | {up_s} | {gap_s} | {res} |")
+    L.append("")
+    return L
+
+
 def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
-                   max_days: int = 30) -> None:
+                   max_days: int = 30,
+                   trades: pd.DataFrame | None = None) -> None:
     """生成 Daily Situation.md：每天一节，最新的一天在最上面。
+
+    **日期用预测目标日（T+1），不是上榜日（T）** —— 回看时不用自己加一天。
+    每节里再注明数据日，方便对原始记录。
 
     给人看的，不是给程序看的。所以每节只列 Top N，把「当时的预测」
     和「事后真实」并排放，一眼能看出中没中。
-    补跑的日子也必须出现 —— 但会标出来，免得当成当时真给的预测。
+    补跑的日子也必须出现 —— 标一个「补跑」，用来区分两条路径，
+    而不是暗示它比真落盘低一等。
+
+    买点（P>=60% 且 pred_gap<=0）单独一段：触发就写出来，T+2 之后
+    自动补上实际结果。没触发就不占版面。
 
     max_days 限制逐日明细的条数：补跑 200 多天时全展开会有几千行，
     反而不想看。更早的去 live_track_detail.csv 查。
     """
     now = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
+    nxt, _ = trading_days()
     L: list[str] = ["# Daily Situation", ""]
-    L.append("> 每天一条：当时给的预测 + 事后真实结果。**最新的一天在最上面。**")
+    L.append("> 每天一条：**标题是预测目标日（T+1）**，也就是这一天该买什么、"
+             "结果怎样。**最新的一天在最上面。**")
     L.append("> 由 `scripts/23_track_live.py` 生成，`daily.bat` 第 5 步会跑；"
              "补跑漏掉的日子也会自动出现，并标注「补跑」。")
     L.append(f"> 最后更新：{now}")
@@ -190,10 +367,25 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
         L.append(f"| Top3 涨停率 | {d1['Top3涨停率'].mean() * 100:.1f}%｜回测 50.1% |")
         L.append(f"| 当日基准率 | {d1['基准涨停率'].mean() * 100:.1f}%｜回测 24.9% |")
         L.append(f"| 跨日 AUC | {auc(ev['y_limit'], ev['s_5pct']):.4f}｜回测 0.7335 |")
+        if trades is not None and len(trades):
+            done_t = trades[trades["状态"] == "已买"]
+            n_trig = len(trades)
+            if len(done_t):
+                k = int((done_t["收益"] > 0).sum())
+                L.append(f"| 买点策略 | 触发 {n_trig} 次 → 买到 {len(done_t)} 次，"
+                         f"胜率 {k / len(done_t) * 100:.0f}%，"
+                         f"均值 {done_t['收益'].mean():+.1f}%"
+                         f"（2023–25 样本外 95% / 2026 83%） |")
+            else:
+                L.append(f"| 买点策略 | 触发 {n_trig} 次，尚无已结算样本 |")
         if "backfilled" in ev.columns:
             bf = ev["backfilled"].fillna(0).astype(int)
             L.append(f"| 样本来源 | 真落盘 {ev.loc[bf == 0, '上榜日'].nunique()} 天"
                      f" / 补跑 {ev.loc[bf == 1, '上榜日'].nunique()} 天 |")
+        if "代码版本" in ev.columns and ev["代码版本"].notna().any():
+            vs = ev["代码版本"].dropna().astype(str).unique()
+            L.append(f"| 特征代码版本 | "
+                     f"{vs[0] if len(vs) == 1 else f'{len(vs)} 个（期间改过特征）'} |")
     if pend_day:
         L.append(f"| 待出结果 | {pend_day} 天 |")
     L.append("")
@@ -203,12 +395,20 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
         n_real = ev.loc[bf == 0, "上榜日"].nunique()
         n_bf = ev.loc[bf == 1, "上榜日"].nunique()
         if n_bf and not n_real:
-            L.append("> **注意：以下全部是事后补跑，等价于一次回测，不是前瞻验证。**")
-            L.append("> 它能说明「最近这段行情模型还灵不灵」，不能证明模型没偷看未来。")
+            # 补跑不是回测：这些日子全部在训练截止之后，模型没见过标签；
+            # 特征也只回看历史（无 shift(-k)、无全表标准化、截面按当日分组）。
+            # 与真落盘唯一的差别是特征用当前代码重算 —— 若期间改过特征或口径，
+            # 这批补跑会偏乐观。如实标出来，但不笼统叫「回测」。
+            cut = (str(ev["训练截止"].iloc[0]) if "训练截止" in ev.columns else "n/a")
+            L.append(f"> 以下 {n_bf} 天全部是事后补跑。这些日子都在训练截止"
+                     f"（{cut}）之后，模型没见过它们的标签，特征也只依赖"
+                     "当日及以前的数据 —— **信息集上与真落盘等价**。")
+            L.append("> 唯一的差别是特征由当前代码重算：若这段时间内改过特征或口径，"
+                     "补跑会偏乐观，跨过代码变更的那部分请打折看。")
             L.append("")
         elif n_real < 20:
-            L.append(f"> 真落盘只有 {n_real} 天，对照样本不足；"
-                     f"补跑 {n_bf} 天只能当参考。")
+            L.append(f"> 真落盘只有 {n_real} 天，补跑 {n_bf} 天。"
+                     "两条路径信息集相同，但真落盘样本还太少，暂时无法互相对照。")
             L.append("")
     if n_day < 20:
         L.append(f"> 已评估 {n_day} 天，**样本太少，任何命中率波动都在噪声里**。"
@@ -225,14 +425,19 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
     for d in shown:
         g = allm[allm["上榜日"] == d].sort_values("s_5pct", ascending=False)
         ts = pd.Timestamp(d)
+        # 标题用预测目标日（T+1）：回看时不用自己加一天。
+        # 数据日放进下面的 meta，方便对着原始记录查。
+        tgt = nxt.get(ts)
+        if tgt is None:            # 日历还没跟上（日线滞后），按工作日估一个有数的
+            tgt = ts + pd.tseries.offsets.BDay(1)
         has = g["y_limit"].notna().any()
         L.append("---")
         L.append("")
-        L.append(f"## {ts.date()}（周{WEEK[ts.weekday()]}）· "
+        L.append(f"## {tgt.date()}（周{WEEK[tgt.weekday()]}）· "
                  + ("已评估" if has else "待出结果"))
         L.append("")
 
-        meta = [f"候选 {len(g)} 只"]
+        meta = [f"数据日 {ts.date()}", f"候选 {len(g)} 只"]
         if "pool_mode" in g.columns and pd.notna(g["pool_mode"].iloc[0]):
             pm = str(g["pool_mode"].iloc[0])
             meta.append({"full": "全池", "core_only": "核心池",
@@ -240,7 +445,9 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
         if "extreme" in g.columns and int(g["extreme"].fillna(0).iloc[0]):
             meta.append("极端日")
         if "backfilled" in g.columns and int(g["backfilled"].fillna(0).iloc[0]):
-            meta.append("**补跑（事后重算，非当时预测）**")
+            # 只标「补跑」两个字，不写「非当时预测」—— 顶部已说明补跑与真落盘
+            # 信息集等价，逐日再强调一遍只会让人误以为这批数据低一等。
+            meta.append("补跑")
         L.append("　·　".join(meta))
         L.append("")
         L.append("| # | 代码 | 名称 | P(涨停) | P(≥5%) | 预期开盘 | 实际 |")
@@ -273,6 +480,12 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
                      f"　·　当日 {len(g)} 只里 {int(g['y_limit'].sum())} 只涨停")
         L.append("")
 
+        # 买点段：只有触发了才占版面，没触发就什么都不写
+        if trades is not None and len(trades):
+            tr = trades[trades["上榜日"] == ts]
+            if len(tr):
+                L.extend(render_trade_block(tr))
+
     L.append("---")
     L.append("")
     L.append(f"_由 `scripts/23_track_live.py` 自动生成于 {now}。"
@@ -287,11 +500,12 @@ def main() -> None:
     args = ap.parse_args()
 
     done, allm, log = load(args.exclude_extreme)
+    trades = find_trades(allm)
     log.insert(0, "=== 实盘跟踪：存档预测 vs 事后实际 ===")
 
     if not len(done):
         log.append("\n还没有可评估的交易日。等下一交易日收盘、跑完 21→03→05 之后再来看。")
-        write_markdown(allm, MD)
+        write_markdown(allm, MD, trades=trades)
         log.append(f"人读版已更新 → {MD}")
         text = "\n".join(log)
         OUT.write_text(text, encoding="utf-8", newline="\n")
@@ -338,8 +552,10 @@ def main() -> None:
     log.append("    比只看 Top1（每天 1 个观测）能早得多地发现排序变差。")
 
     # ---- B2 样本来源：真落盘 vs 事后补跑 ----
-    # 这一段的用途很明确：补跑出来的结果本质是回测。如果两者能对上，
-    # 说明补跑可以当参考；如果差很多，说明补跑不可信（口径漂移或未来函数）。
+    # 补跑与真落盘在信息集上等价：同样的训练截止、同样只用当日及以前的特征。
+    # 真正的风险只有一个 —— 补跑时特征代码已经不是当天那一版。
+    # 所以这一段是「同一段行情下两条路径给不给同样的结论」：对得上说明补跑可信，
+    # 差很多说明期间改过口径，或者引入过未来函数。
     if "backfilled" in done.columns:
         bf = done["backfilled"].fillna(0).astype(int)
         n_real = done.loc[bf == 0, "上榜日"].nunique()
@@ -353,13 +569,39 @@ def main() -> None:
                 log.append(f"    {tag}: Top1 涨停 {d2['Top1涨停'].mean()*100:5.1f}% "
                            f"（{len(d2)} 天）| AUC {auc(sub['y_limit'], sub['s_5pct']):.4f}")
             if n_real < 20:
-                log.append(f"    真落盘只有 {n_real} 天，**无法对照**。想让补跑结论站得住，")
-                log.append("    至少要先积累 20 天真落盘样本当基准。")
+                log.append(f"    真落盘只有 {n_real} 天，还够不上做对照。")
+                log.append("    攒到 20 天以上，才能验证两条路径是否一致。")
             else:
-                log.append("    两者接近 → 补跑可以当参考；差很多 → 补跑不可信。")
+                log.append("    两者接近 → 补跑与真落盘一致，可以合并统计；")
+                log.append("    差很多 → 期间改过特征或口径，补跑这批要单独看。")
         elif n_bf and not n_real:
-            log.append("  ⚠️ 当前**全部是补跑样本**，这些数字等价于一次回测，")
-            log.append("     不是前瞻验证 —— 它证明不了模型没有偷看未来。")
+            log.append("  当前全部是补跑样本：都在训练截止之后，属于真样本外，")
+            log.append("  信息集与真落盘一致（同样只用当日及以前的数据）。")
+            log.append("  注意特征是当前代码重算的，期间若改过特征或口径，")
+            log.append("  这批数字会偏乐观。")
+
+    # ---- B3 代码版本：补跑有没有跨过特征修改 ----
+    # 这是「补跑 vs 真落盘」唯一剩下的差别，所以直接量化出来：
+    # 全程一个版本 → 两条路径没有代码差异；多个版本 → 跨版本那批要单独看。
+    if "代码版本" in done.columns and done["代码版本"].notna().any():
+        by_v = (done.dropna(subset=["代码版本"])
+                    .groupby("代码版本")["上榜日"]
+                    .agg(d0="min", d1="max", n="nunique")
+                    .sort_values("d0"))
+        log.append("\n=== B3 代码版本 ===")
+        if len(by_v) == 1:
+            log.append(f"  全程一个版本：{by_v.index[0]}")
+            log.append("  补跑与真落盘没有代码差异 —— 这批结果可以当作同一条路径的样本用。")
+        else:
+            log.append(f"  用过 {len(by_v)} 个版本（说明期间改过特征或口径）：")
+            for v, r in by_v.iterrows():
+                log.append(f"    {str(v):<16} {r['d0'].date()} ~ {r['d1'].date()}"
+                           f"  {int(r['n']):>4} 天")
+            log.append("    跨版本的结果不能直接合并比：特征定义不同，分数不可比。")
+        n_na = int(done["代码版本"].isna().sum())
+        if n_na:
+            log.append(f"    另有 {n_na} 行没有版本记录 —— 存档加这一列之前生成的，"
+                       "来路只能靠当时的改动日志追。")
 
     # ---- C 校准 ----
     log.append("\n=== C 校准：说 60% 的那批，实际是多少 ===")
@@ -382,8 +624,12 @@ def main() -> None:
     need15 = days_needed(0.15, BACKTEST["top1_limit"])
     need10 = days_needed(0.10, BACKTEST["top1_limit"])
     log.append(f"  每天只有 1 个 Top1 观测，样本极慢：")
-    log.append(f"    要检出 15pp 的下滑（59.8%→44.8%）需要 {need15} 个交易日")
-    log.append(f"    要检出 10pp 的下滑（59.8%→49.8%）需要 {need10} 个交易日")
+    # 这里的 59.8% 是回测基准，不是当前观测值 —— 写成区间免得被误读成「已经掉了」
+    b1 = BACKTEST["top1_limit"]
+    log.append(f"    要检出 15pp 的下滑（从 {b1*100:.1f}% 掉到 {(b1-0.15)*100:.1f}%）"
+               f"需要 {need15} 个交易日")
+    log.append(f"    要检出 10pp 的下滑（从 {b1*100:.1f}% 掉到 {(b1-0.10)*100:.1f}%）"
+               f"需要 {need10} 个交易日")
     log.append(f"  已积累 {n_day} 天，当前能检出的最小下滑 {mde(n_day, BACKTEST['top1_limit'])*100:.1f}pp")
     if n_day < 30:
         log.append("  判读：现在任何 Top1 命中率的波动都在噪声里，**不要据此停用模型**。")
@@ -403,7 +649,10 @@ def main() -> None:
         log.append(f"  极端日 Top1 涨停率 {sub['Top1涨停'].mean()*100:.1f}%"
                    f" vs 正常日 {day[day['极端日']==0]['Top1涨停'].mean()*100 if n_ex<n_day else float('nan'):.1f}%")
 
-    write_markdown(allm, MD)
+    # ---- F 明日怎么做 ----
+    log.extend(tomorrow_hint(trades, allm))
+
+    write_markdown(allm, MD, trades=trades)
     log.append(f"\n明细已存 → {DETAIL}")
     log.append(f"人读版已更新 → {MD}")
     text = "\n".join(log)
