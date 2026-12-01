@@ -38,7 +38,9 @@
 """
 import argparse
 import os
+import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 import lightgbm as lgb
@@ -57,6 +59,35 @@ DATA = "data/processed/dataset_v1.parquet"
 PENDING = "data/processed/pending_latest.parquet"   # 标签待定：T+1 还没发生的那一天
 OUT = Path("data/processed/forecast_oos.parquet")
 REPORT = Path("data/processed/forecast_report.txt")
+
+
+@lru_cache(maxsize=1)
+def code_version() -> str:
+    """当前代码的 git 短 hash —— 「这条预测是哪一版特征算出来的」。
+
+    补跑与真落盘的唯一差别就是特征代码版本：截止日相同、都只用当日及以前的
+    数据、模型也冻结。所以把版本记进存档，事后才能判断某批补跑有没有跨过
+    特征修改，而不是靠回忆。
+
+    工作区有未提交改动时加 ``+dirty`` —— 那种情况下 hash 已经不代表实际跑的代码。
+    取不到 git（不是仓库 / 没装）就返回 unknown，不影响预测本身。
+    """
+    root = Path(__file__).resolve().parents[1]
+
+    def _git(*args: str):
+        return subprocess.run(["git", *args], cwd=root, capture_output=True,
+                              text=True, timeout=5)
+
+    try:
+        r = _git("rev-parse", "--short", "HEAD")
+        if r.returncode != 0 or not r.stdout.strip():
+            return "unknown"
+        ver = r.stdout.strip()
+        # 只算已跟踪文件的改动，避免 data/ 那堆未跟踪的中间产物天天把状态刷成 dirty
+        d = _git("status", "--porcelain", "--untracked-files=no")
+        return f"{ver}+dirty" if (d.returncode == 0 and d.stdout.strip()) else ver
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
 
 FOLDS = [
     ("2022-12-31", "2023-01-01", "2023-12-31"),
@@ -368,6 +399,8 @@ def _finish_forecast(got: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
     rec["pool_mode"] = "core_only" if core_only else ("auto_fallback" if extreme else "full")
     rec["生成时间"] = pd.Timestamp.now().floor("s")
     rec["训练截止"] = deploy["cutoff"]
+    # 记下特征代码版本：补跑与真落盘唯一的差别就在这里，不记就只能靠回忆。
+    rec["代码版本"] = code_version()
     rec["backfilled"] = int(backfilled)
     hist_fp = Path("data/processed/forecast_history.parquet")
     if hist_fp.exists():
@@ -393,10 +426,16 @@ def backfill_predict(df: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
                      days: int | None = 20) -> None:
     """补跑漏掉的预测。
 
+    补跑不是回测：下面有一道 cutoff 截断，只补训练截止之后的日子，
+    那些标签模型一条都没见过，属于真样本外。
+
     事后补跑之所以成立：模型是固定的末折模型（训练截止 2025-12-18），
-    特征全部是 T 日盘后可得，LightGBM 预测又是确定性的 ——
-    所以重算出来的分数与当天跑完全一致。
-    存档里标 backfilled=1，验证时可以和真正当天落盘的样本分开统计。
+    特征全部是 T 日盘后可得（无 shift(-k)、无全表标准化、截面按当日分组），
+    LightGBM 预测又是确定性的 —— 只要特征代码版本没变，
+    重算出来的分数与当天跑完全一致。
+
+    唯一不等价的地方就是那个「代码版本」：如果补跑跨越了一次特征修改，
+    这批分数会偏乐观。标 backfilled=1 就是为了能把它们和真落盘分开看。
 
     days=None 表示从存档最后一天一直补到数据集最后一天（不限跨度）。
     """
