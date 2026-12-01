@@ -34,6 +34,11 @@ TRADE_P = 0.60
 TRADE_GAP = 0.0
 BUY_GAP_MAX = 3.0
 
+# 纸面跟踪：独立审查的网格最优是 P>=70% 且 pred_gap<=-1，但那是从同一批数据里
+# 挑出来的（二次过拟合，n=22 的置信区间和当前配置重叠），所以不换参数，
+# 只并行记录这一组会不会更好。不动真钱，攒够样本再比。
+PAPER_P, PAPER_GAP = 0.70, -1.0
+
 # 逐日表的「实际开盘」列从这一数据日起渲染。更早的节维持原样 ——
 # 历史记录不回头改，改动只对新产生的日子生效。
 ACTUAL_OPEN_FROM = pd.Timestamp("2026-12-01")
@@ -221,7 +226,8 @@ def sync_outcomes(allm: pd.DataFrame, log: list) -> None:
         mg.to_parquet(HIST, index=False)
 
 
-def find_trades(hist: pd.DataFrame) -> pd.DataFrame:
+def find_trades(hist: pd.DataFrame, p_min: float | None = None,
+                gap_max: float | None = None) -> pd.DataFrame:
     """扫存档里的买点：P>=60% 且 pred_gap<=0，并回填 T+1/T+2 的真实开盘。
 
     三态：
@@ -232,8 +238,10 @@ def find_trades(hist: pd.DataFrame) -> pd.DataFrame:
     """
     if not len(hist):
         return pd.DataFrame()
-    s = hist[(hist["p_limit_cal"] >= TRADE_P)
-             & (hist["pred_gap"] <= TRADE_GAP)].copy()
+    p_min = TRADE_P if p_min is None else p_min
+    g_max = TRADE_GAP if gap_max is None else gap_max
+    s = hist[(hist["p_limit_cal"] >= p_min)
+             & (hist["pred_gap"] <= g_max)].copy()
     if not len(s):
         return pd.DataFrame()
 
@@ -297,7 +305,12 @@ def load(exclude_extreme: bool) -> tuple[pd.DataFrame, list[str]]:
 
     keep = ["代码", "上榜日", "y_limit", "y_5pct", "ret_t1", "gap", "y_limit_tradable"]
     real = df[[c for c in keep if c in df.columns]].drop_duplicates(["代码", "上榜日"])
-    m = hist.merge(real, on=["代码", "上榜日"], how="left")
+    # 存档自己也可能带 gap / ret_t1（sync_outcomes 回填的），merge 会撞出 _x/_y。
+    # 以 dataset 为准，dataset 缺了才退回存档 —— 数据集是权威源，存档只是记录。
+    m = hist.merge(real, on=["代码", "上榜日"], how="left", suffixes=("_arc", ""))
+    for c in [c for c in keep if f"{c}_arc" in m.columns]:
+        m[c] = m[c].combine_first(m[f"{c}_arc"])
+        m = m.drop(columns=[f"{c}_arc"])
 
     if exclude_extreme and "extreme" in m.columns:
         n0 = m["上榜日"].nunique()
@@ -455,7 +468,22 @@ def render_stop_state(st: dict, md: bool = True) -> list[str]:
     return out
 
 
-def tomorrow_hint(trades: pd.DataFrame, allm: pd.DataFrame) -> list[str]:
+def _paper_line(paper: pd.DataFrame | None, last: pd.Timestamp) -> list[str]:
+    """今晚纸面组合会选中谁。只记录，永远不下单。"""
+    if paper is None or not len(paper):
+        return []
+    pr = paper[paper["上榜日"] == last]
+    if not len(pr):
+        return []
+    items = "、".join(
+        f"{r['代码']} {str(r['名称'])[:4]}（P {r['P'] * 100:.0f}% / 预期 {r['pred_gap']:+.1f}%）"
+        for _, r in pr.head(5).iterrows())
+    more = f" 等 {len(pr)} 只" if len(pr) > 5 else ""
+    return [f"  纸面组合（P≥70% 且预期≤−1%）命中{more}：{items}　—— 不下单，只记录"]
+
+
+def tomorrow_hint(trades: pd.DataFrame, allm: pd.DataFrame,
+                  paper: pd.DataFrame | None = None) -> list[str]:
     """给「今晚跑完、明早怎么操作」的答案。
 
     原来打算单独写一个 scan_tomorrow.py，直接并进来更省事：
@@ -484,6 +512,7 @@ def tomorrow_hint(trades: pd.DataFrame, allm: pd.DataFrame) -> list[str]:
     if not len(tr):
         L.append("  没有买点：没有同时满足「P≥60%」和「预期开盘≤0」的票。")
         L.append("  明天不用挂单。")
+        L.extend(_paper_line(paper, last))
         return L
     L.append(f"  触发 {len(tr)} 只：")
     for _, r in tr.iterrows():
@@ -494,6 +523,7 @@ def tomorrow_hint(trades: pd.DataFrame, allm: pd.DataFrame) -> list[str]:
                      f"（数据日收盘 {r['收盘价']:.2f} ×1.03）")
     L.append("  9:20 前看集合竞价参考价：超过上面的撤单价就撤，否则等 9:25 成交。")
     L.append("  卖出：T+2 开盘集合竞价挂单。")
+    L.extend(_paper_line(paper, last))
     return L
 
 
@@ -527,7 +557,8 @@ def render_trade_block(tr: pd.DataFrame) -> list[str]:
 
 def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
                    max_days: int = 30,
-                   trades: pd.DataFrame | None = None) -> None:
+                   trades: pd.DataFrame | None = None,
+                   paper: pd.DataFrame | None = None) -> None:
     """生成 Daily Situation.md：每天一节，最新的一天在最上面。
 
     **日期用预测目标日（T+1），不是上榜日（T）** —— 回看时不用自己加一天。
@@ -607,6 +638,16 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
                          f"（2023–25 样本外 95% / 2026 83%） |")
             else:
                 L.append(f"| 买点策略 | 触发 {n_trig} 次，尚无已结算样本 |")
+        # 纸面组合：更严的阈值，只记录不下单。攒够样本再决定要不要换参数，
+        # 现在换等于拿 2026 的数据再挑一次阈值，是二次过拟合。
+        if paper is not None and len(paper):
+            pb = paper[paper["状态"] == "已买"]
+            if len(pb):
+                L.append(f"| 纸面组合（70%/−1%） | 触发 {len(paper)} 次 → 买到 {len(pb)} 次，"
+                         f"胜率 {(pb['收益'] > 0).mean() * 100:.0f}%，"
+                         f"均值 {pb['收益'].mean():+.1f}%（仅记录，不下单） |")
+            else:
+                L.append(f"| 纸面组合（70%/−1%） | 触发 {len(paper)} 次，尚无已结算样本 |")
         if "backfilled" in ev.columns:
             bf = ev["backfilled"].fillna(0).astype(int)
             L.append(f"| 样本来源 | 真落盘 {ev.loc[bf == 0, '上榜日'].nunique()} 天"
@@ -746,11 +787,15 @@ def main() -> None:
     # 顺手把已经出来的实际结果写回存档，以后对账不再依赖数据集是否还在
     sync_outcomes(allm, log)
     trades = find_trades(allm)
+    # 纸面组合的阈值更严，候选必然是主策略的子集 —— 直接在结果上过滤，
+    # 不必再扫一遍存档、重读一遍日线。
+    paper = (trades[(trades["P"] >= PAPER_P) & (trades["pred_gap"] <= PAPER_GAP)]
+             if len(trades) else trades)
     log.insert(0, "=== 实盘跟踪：存档预测 vs 事后实际 ===")
 
     if not len(done):
         log.append("\n还没有可评估的交易日。等下一交易日收盘、跑完 21→03→05 之后再来看。")
-        write_markdown(allm, MD, trades=trades)
+        write_markdown(allm, MD, trades=trades, paper=paper)
         log.append(f"人读版已更新 → {MD}")
         text = "\n".join(log)
         OUT.write_text(text, encoding="utf-8", newline="\n")
@@ -914,9 +959,9 @@ def main() -> None:
                    f" vs 正常日 {day[day['极端日']==0]['Top1涨停'].mean()*100 if n_ex<n_day else float('nan'):.1f}%")
 
     # ---- F 明日怎么做 ----
-    log.extend(tomorrow_hint(trades, allm))
+    log.extend(tomorrow_hint(trades, allm, paper))
 
-    write_markdown(allm, MD, trades=trades)
+    write_markdown(allm, MD, trades=trades, paper=paper)
     log.append(f"\n明细已存 → {DETAIL}")
     log.append(f"人读版已更新 → {MD}")
     text = "\n".join(log)
