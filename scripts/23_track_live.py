@@ -34,6 +34,10 @@ TRADE_P = 0.60
 TRADE_GAP = 0.0
 BUY_GAP_MAX = 3.0
 
+# 逐日表的「实际开盘」列从这一数据日起渲染。更早的节维持原样 ——
+# 历史记录不回头改，改动只对新产生的日子生效。
+ACTUAL_OPEN_FROM = pd.Timestamp("2026-12-01")
+
 # 回测基准（2023-2026 样本外，938 天）。实盘偏离这些数就要警惕。
 BACKTEST = {"top1_limit": 0.598, "top3_limit": 0.501, "top1_5pct": 0.650,
             "auc_limit": 0.7335, "pool_limit": 0.249}
@@ -450,8 +454,16 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
             meta.append("补跑")
         L.append("　·　".join(meta))
         L.append("")
-        L.append("| # | 代码 | 名称 | P(涨停) | P(≥5%) | 预期开盘 | 实际 |")
-        L.append("|---|---|---|---|---|---|---|")
+        # 实际开盘（T+1 跳空）单独一列，和「预期开盘」并排放，方便逐日核对
+        # pred_gap 准不准 —— 买点规则的第一道门槛就是它，偏差多少必须看得见。
+        # 只有 2026-12-01 及之后的数据日才带这一列，更早的节保持原样。
+        show_open = ts >= ACTUAL_OPEN_FROM
+        if show_open:
+            L.append("| # | 代码 | 名称 | P(涨停) | P(≥5%) | 预期开盘 | 实际开盘 | 实际涨幅 |")
+            L.append("|---|---|---|---|---|---|---|---|")
+        else:
+            L.append("| # | 代码 | 名称 | P(涨停) | P(≥5%) | 预期开盘 | 实际 |")
+            L.append("|---|---|---|---|---|---|---|")
         for i, (_, r) in enumerate(g.head(top).iterrows(), 1):
             nm = str(r.get("名称", ""))[:6]
             if pd.isna(r.get("y_limit")):
@@ -462,8 +474,14 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
                 real = f"{r['ret_t1']:+.1f}%"
             gap = r.get("pred_gap", np.nan)
             gap_s = "—" if pd.isna(gap) else f"{gap:+.1f}%"
-            L.append(f"| {i} | {r['代码']} | {nm} | {r['p_limit_cal'] * 100:.0f}% "
-                     f"| {r['p_5pct_cal'] * 100:.0f}% | {gap_s} | {real} |")
+            if show_open:
+                ao = r.get("gap", np.nan)      # dataset 的 gap = T+1 实际开盘涨幅
+                ao_s = "—" if pd.isna(ao) else f"{ao:+.1f}%"
+                L.append(f"| {i} | {r['代码']} | {nm} | {r['p_limit_cal'] * 100:.0f}% "
+                         f"| {r['p_5pct_cal'] * 100:.0f}% | {gap_s} | {ao_s} | {real} |")
+            else:
+                L.append(f"| {i} | {r['代码']} | {nm} | {r['p_limit_cal'] * 100:.0f}% "
+                         f"| {r['p_5pct_cal'] * 100:.0f}% | {gap_s} | {real} |")
         if len(g) > top:
             L.append("")
             L.append(f"（其余 {len(g) - top} 只未列出，完整明细见 `live_track_detail.csv`）")
