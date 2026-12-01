@@ -20,6 +20,7 @@
 """
 import argparse
 import sys
+import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -47,6 +48,34 @@ TRADE_GAP = 0.0
 MINUTE_FIELDS = "date,time,open,high,low,close,volume,amount"
 SLEEP_SINA = 0.45
 PAD_DAYS = 7          # 新股没有分钟线时，按上榜日 ±7 天拉
+MINUTE_TIMEOUT = 25   # 单次分钟线拉取的硬超时（秒）
+MINUTE_RETRY = 5      # 单只票最多重试几次
+
+
+def run_with_timeout(fn, timeout: float):
+    """在 daemon 线程里跑 fn，超时返回 (None, 'timeout')。
+
+    baostock 会偶发挂起：连接建着、服务端不回数据，query 和 rs.next() 都可能
+    永远不返回（实测 2026-12-01 卡在 sh.605580 上五分钟没有任何动静，CPU 也不动）。
+    标准库没有可中断的同步调用，只能用线程兜住；daemon=True 保证挂住的线程
+    不会阻止进程退出。
+    """
+    box: dict = {}
+
+    def _run() -> None:
+        try:
+            box["v"] = fn()
+        except Exception as exc:      # noqa: BLE001 —— 任何异常都当失败，交给重试
+            box["e"] = exc
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    th.join(timeout)
+    if th.is_alive():
+        return None, "timeout"
+    if "e" in box:
+        return None, repr(box["e"])
+    return box.get("v"), None
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -334,6 +363,7 @@ def step_minute(codes: set[str], lhb_dates: list[str], log: list) -> set[str]:
     old_lhb = pd.read_parquet(LHB_MB)
     old_lhb["上榜日"] = pd.to_datetime(old_lhb["上榜日"]).dt.strftime("%Y-%m-%d")
     updated, failed = set(), []
+    dead_streak = 0
     today = date.today().strftime("%Y-%m-%d")
 
     try:
@@ -369,20 +399,50 @@ def step_minute(codes: set[str], lhb_dates: list[str], log: list) -> set[str]:
                     wins.append((cs, ce))
                 windows = wins
 
-            frames, bad = [], False
-            for s, e in windows:
-                rs = bs.query_history_k_data_plus(bcode, MINUTE_FIELDS, s, e, "5", "3")
-                rows = []
-                while rs.error_code == "0" and rs.next():
-                    rows.append(rs.get_row_data())
-                if rs.error_code != "0":
-                    bad = True
-                    break
-                if rows:
-                    frames.append(pd.DataFrame(rows, columns=rs.fields))
-                time.sleep(0.2)
+            # 拉取加硬超时 + 重试：baostock 挂起时 query/next 会一直不返回，
+            # 一整晚就废在这一只票上（2026-12-01 实测卡了 5 分钟 CPU 零增长）。
+            def _pull(_bcode: str = bcode, _wins: list = list(windows)):
+                out = []
+                for s, e in _wins:
+                    rs = bs.query_history_k_data_plus(
+                        _bcode, MINUTE_FIELDS, s, e, "5", "3")
+                    rows = []
+                    while rs.error_code == "0" and rs.next():
+                        rows.append(rs.get_row_data())
+                    if rs.error_code != "0":
+                        raise RuntimeError(f"{rs.error_code} {rs.error_msg}")
+                    if rows:
+                        out.append(pd.DataFrame(rows, columns=rs.fields))
+                    time.sleep(0.2)
+                return out
 
-            if bad or not frames:
+            frames, err = None, None
+            for attempt in range(MINUTE_RETRY):
+                frames, err = run_with_timeout(_pull, MINUTE_TIMEOUT)
+                if err is None:
+                    break
+                # 挂住的查询可能还攥着连接，先断开重建再试
+                try:
+                    bs.logout()
+                except Exception:
+                    pass
+                try:
+                    bs.login()
+                except Exception:
+                    pass
+                time.sleep(1.0 * (attempt + 1))
+
+            if err is not None:
+                log.append(f"    {code} 拉取失败 {MINUTE_RETRY} 次：{err}")
+                failed.append(code)
+                dead_streak += 1
+                if dead_streak >= 3:
+                    log.append(f"  [!] 连续 {dead_streak} 只拉不到，"
+                               "baostock 疑似不可用，先停下，稍后重跑会接着补")
+                    break
+                continue
+            dead_streak = 0
+            if not frames:
                 failed.append(code)
                 continue
 
@@ -488,8 +548,12 @@ def main():
     if not args.skip_daily:
         step_daily(codes, dates, log)
     if not args.skip_minute:
-        got = step_minute(codes, dates, log)
-        step_seal(got, dates, log)
+        step_minute(codes, dates, log)
+        # 封板特征按「本次涉及的股票」算，不能只传 step_minute 的返回值：
+        # 分钟线早就是最新的时候 got 是空集，但那几天的封板特征照样缺。
+        # 2026-12-01 实测：12-01 上榜 60 只，封板特征一条没生成，体检报
+        # 「最新上榜日有 0 条」。step_seal 内部按 (code, date) 去重，传全量不会重算。
+        step_seal(codes, dates, log)
 
     # 收尾体检
     log.append("\n=== 体检 ===")
