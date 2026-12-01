@@ -19,6 +19,7 @@ from scipy.stats import binomtest, norm
 
 ROOT = Path(__file__).resolve().parent.parent
 HIST = ROOT / "data/processed/forecast_history.parquet"
+OOS = ROOT / "data/processed/forecast_oos.parquet"   # 复核口径：walk_forward 滚动样本外
 DATA = ROOT / "data/processed/dataset_v1.parquet"
 DAILY = ROOT / "data/raw/daily"
 OUT = ROOT / "data/processed/live_track_report.txt"
@@ -438,11 +439,105 @@ def stop_loss_state(trades: pd.DataFrame) -> dict:
     return out
 
 
+_OOS_CACHE: dict | None = None
+
+
+def oos_stop_state() -> dict | None:
+    """复核口径的止损状态：用 walk_forward 的滚动样本外预测重算同一套买点。
+
+    和存档口径差两层：样本量（179 vs 55 笔）和预测版本（pred_gap 来自另一次
+    训练，选中的票约一半不同）。两边冲突说明结论对样本选择敏感 —— 这种时候
+    取保守的那个，别把乐观的当结论。
+
+    代价是每次多读约一百只票的日线，几秒钟；结果缓存在进程内，只算一次。
+    """
+    global _OOS_CACHE
+    if _OOS_CACHE is not None:
+        return _OOS_CACHE
+    if not OOS.exists():
+        return None
+    try:
+        o = pd.read_parquet(OOS, columns=["上榜日", "代码", "p_limit_cal",
+                                          "pred_gap", "gap"])
+    except (OSError, ValueError):
+        return None
+    o["上榜日"] = pd.to_datetime(o["上榜日"]).dt.normalize()
+    o["代码"] = o["代码"].astype(str).str.zfill(6)
+    s = o[(o["p_limit_cal"] >= TRADE_P) & (o["pred_gap"] <= TRADE_GAP)
+          & (o["gap"] <= BUY_GAP_MAX)]
+    if not len(s):
+        return None
+
+    rows, cache = [], {}
+    for _, r in s.iterrows():
+        code, day = r["代码"], r["上榜日"]
+        if code not in cache:
+            fp = DAILY / f"{code}.parquet"
+            if fp.exists():
+                k = pd.read_parquet(fp, columns=["date", "open"])
+                k["date"] = pd.to_datetime(k["date"]).dt.normalize()
+                cache[code] = (k.drop_duplicates("date")
+                                .sort_values("date").reset_index(drop=True))
+            else:
+                cache[code] = None
+        k = cache[code]
+        if k is None:
+            continue
+        hit = k.index[k["date"] == day]
+        if not len(hit):
+            continue
+        i = int(hit[0])
+        if i + 2 >= len(k):
+            continue
+        o1, o2 = float(k.loc[i + 1, "open"]), float(k.loc[i + 2, "open"])
+        if o1 <= 0:
+            continue
+        rows.append({"上榜日": day, "状态": "已买", "收益": (o2 / o1 - 1) * 100})
+
+    _OOS_CACHE = stop_loss_state(pd.DataFrame(rows)) if rows else None
+    return _OOS_CACHE
+
+
+_LEVEL_ORDER = {"正常": 0, "警戒": 1, "停用": 2}
+
+
+def combine_states(primary: dict, peer: dict | None) -> dict:
+    """两个口径取保守：任一边更严重就按严重的算。
+
+    存档样本少、还含补跑，容易偏乐观；复核样本多，但预测来自另一版模型。
+    两边都不是真正的实盘记录，冲突时按更差的一档处理 —— 风控宁可早一步。
+    """
+    if peer is None:
+        return primary
+    out = dict(primary)
+    out["peer"] = peer
+    out["diverged"] = peer["level"] != primary["level"]
+    # 覆盖 level 之前先记住主口径自己的判定，否则下面会把「存档：正常」
+    # 渲染成合并后的「存档：警戒」，两个口径看起来都触发了。
+    out["_primary_level"] = primary["level"]
+    if _LEVEL_ORDER[peer["level"]] > _LEVEL_ORDER[primary["level"]]:
+        out["level"] = peer["level"]
+        out["reason"] = peer["reason"]      # 来源由标题里的「— 复核口径触发」标明
+        out["_from"] = "复核"
+    else:
+        out["_from"] = "存档"
+    return out
+
+
+def _fmt_state(st: dict) -> str:
+    s = f"{st['n_all']} 笔 · 连亏 {st['streak']}"
+    if not np.isnan(st["win"]):
+        s += (f" · 滚动 {st['n']} 笔胜率 {st['win'] * 100:.0f}%"
+              f"、均值 {st['mean']:+.1f}%")
+    return s
+
+
 def render_stop_state(st: dict, md: bool = True) -> list[str]:
-    """退出规则的状态条。正常也写一行 —— 让人知道系统在盯，而不是沉默。"""
-    tail = (f"已结算 {st['n_all']} 笔 · 连亏 {st['streak']} 笔"
-            + (f" · 滚动 {st['n']} 笔胜率 {st['win'] * 100:.0f}%、均值 {st['mean']:+.1f}%"
-               if not np.isnan(st["win"]) else ""))
+    """退出规则的状态条。正常也写一行 —— 让人知道系统在盯，而不是沉默。
+
+    带 peer 时同时列出两个口径：只看一个，很可能看到的是乐观的那个。
+    """
+    peer = st.get("peer")
     if st["level"] == "停用":
         head = f"**【停用】{'；'.join(st['reason'])}**"
         body = ("按退出规则，**现在不要按这条规则下单**。先复核行情结构、"
@@ -454,16 +549,34 @@ def render_stop_state(st: dict, md: bool = True) -> list[str]:
         head = "**退出规则：正常**"
         body = ""
 
+    if peer is not None and st.get("diverged"):
+        head += f"　— {st.get('_from', '')}口径触发，两口径不一致，按保守的算"
+
+    lines: list[str] = []
+    if peer is None:
+        lines.append(f"已结算 {st['n_all']} 笔 · 连亏 {st['streak']} 笔"
+                     + (f" · 滚动 {st['n']} 笔胜率 {st['win'] * 100:.0f}%"
+                        f"、均值 {st['mean']:+.1f}%"
+                        if not np.isnan(st["win"]) else ""))
+    else:
+        # 存档在前（那是每日报告的主口径），复核在后作对照
+        lines.append(f"存档：{st.get('_primary_level', st['level'])} · {_fmt_state(st)}")
+        lines.append(f"复核：{peer['level']} · {_fmt_state(peer)}")
+        if st.get("diverged"):
+            lines.append("两个口径结论不同时取更差的一档 —— 存档样本少且含补跑，"
+                         "复核预测来自另一版模型，谁都不算真正的实盘记录。")
+
     if not md:
-        out = [f"  状态：{st['level']}　{tail}"]
+        out = [f"  状态：{st['level']}"]
+        out.extend(f"    {x}" for x in lines)
         if st["reason"]:
-            out[0] += f"\n  触发：{'；'.join(st['reason'])}"
+            out.append(f"    触发：{'；'.join(st['reason'])}")
         return out
 
     out = [f"> {head}"]
     if body:
         out.append(f"> {body}")
-    out.append(f"> {tail}")
+    out.extend(f"> {x}" for x in lines)
     out.append("")
     return out
 
@@ -503,7 +616,7 @@ def tomorrow_hint(trades: pd.DataFrame, allm: pd.DataFrame,
     L = ["\n=== F 明日操作（买点规则）==="]
     L.append(f"  数据日 {last.date()} → 目标日 {tgt.date()}{est}")
     # 状态放最前面：先回答「还能不能做」，再回答「做哪只」
-    st = stop_loss_state(trades)
+    st = combine_states(stop_loss_state(trades), oos_stop_state())
     L.extend(render_stop_state(st, md=False))
     if st["level"] == "停用":
         L.append("  【停用】明早不要按这条规则挂单，先复核是不是规则失效。")
@@ -596,7 +709,8 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
 
     # 退出规则放在总览之前：每天打开先看到「还能不能按规则做」，
     # 而不是先看一堆命中率再自己判断。
-    L.extend(render_stop_state(stop_loss_state(trades)))
+    L.extend(render_stop_state(
+        combine_states(stop_loss_state(trades), oos_stop_state())))
 
     # ---- 总览 ----
     L.append("## 总览")

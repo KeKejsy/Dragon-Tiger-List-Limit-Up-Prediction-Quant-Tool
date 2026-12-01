@@ -99,5 +99,53 @@ class TestStopLossState(unittest.TestCase):
         self.assertIn("不要", text)
 
 
+class TestCombineStates(unittest.TestCase):
+    """两个口径合并：取保守，且不能把主口径的判定改掉。"""
+
+    @staticmethod
+    def st(level, win=0.80, mean=6.0, n=20, n_all=55, reason=None):
+        return {"level": level, "reason": reason or [], "streak": 0,
+                "win": win, "mean": mean, "n": n, "n_all": n_all}
+
+    def test_peer_worse_wins(self):
+        a = self.st("正常")
+        b = self.st("警戒", 0.65, 2.6, 20, 179, ["滚动 20 笔均值 +2.6%（警戒 +3.0%）"])
+        out = track.combine_states(a, b)
+        self.assertEqual(out["level"], "警戒")
+        self.assertTrue(out["diverged"])
+        self.assertEqual(out["_from"], "复核")
+        self.assertIn("均值", out["reason"][0])
+
+    def test_primary_worse_keeps_primary(self):
+        a = self.st("停用", reason=["连续亏损 5 笔"])
+        b = self.st("正常")
+        out = track.combine_states(a, b)
+        self.assertEqual(out["level"], "停用")
+        self.assertEqual(out["_from"], "存档")
+
+    def test_primary_level_is_preserved(self):
+        # 合并后 level 被覆盖，但要能还原出主口径自己的判定
+        a = self.st("正常")
+        b = self.st("警戒")
+        out = track.combine_states(a, b)
+        self.assertEqual(out["_primary_level"], "正常")
+
+    def test_same_level_not_diverged(self):
+        out = track.combine_states(self.st("警戒"), self.st("警戒"))
+        self.assertFalse(out["diverged"])
+
+    def test_no_peer_returns_primary_untouched(self):
+        a = self.st("正常")
+        self.assertIs(track.combine_states(a, None), a)
+
+    def test_render_lists_both_lines(self):
+        a = self.st("正常")
+        b = self.st("警戒", 0.65, 2.6, 20, 179, ["滚动 20 笔均值 +2.6%（警戒 +3.0%）"])
+        text = "\n".join(track.render_stop_state(track.combine_states(a, b)))
+        self.assertIn("存档：正常", text)
+        self.assertIn("复核：警戒", text)
+        self.assertIn("取更差的一档", text)
+
+
 if __name__ == "__main__":
     unittest.main()
