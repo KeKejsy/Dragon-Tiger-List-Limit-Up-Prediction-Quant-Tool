@@ -43,6 +43,48 @@ BACKTEST = {"top1_limit": 0.598, "top3_limit": 0.501, "top1_5pct": 0.650,
             "auc_limit": 0.7335, "pool_limit": 0.249}
 
 
+GAP_BINS = [(-np.inf, -3.0, "≤-3%"), (-3.0, -1.0, "-3~-1%"),
+            (-1.0, 1.0, "-1~1%"), (1.0, 3.0, "1~3%"), (3.0, np.inf, ">3%")]
+
+
+def gap_quality(d: pd.DataFrame) -> dict | None:
+    """预期开盘（pred_gap）与实际开盘（gap）的吻合度。
+
+    买点规则的第一道门槛就是 pred_gap<=0，这个数准不准直接决定候选池质量，
+    而它在逐日表里只能一行行看，所以单列一段汇总。
+
+    「低开命中」不能孤立看：如果样本里本来就多数低开，命中率高不代表预测有用。
+    所以同时给全样本实际<=0 的比例作基准，两者之差才是信息量。
+    """
+    if not {"pred_gap", "gap"} <= set(d.columns):
+        return None
+    s = d[["pred_gap", "gap"]].apply(pd.to_numeric, errors="coerce").dropna()
+    if len(s) < 50:
+        return None
+    p = s["pred_gap"].to_numpy(dtype=float)
+    a = s["gap"].to_numpy(dtype=float)
+    out = {
+        "n": len(s),
+        "corr": (float(np.corrcoef(p, a)[0, 1])
+                 if p.std() > 0 and a.std() > 0 else np.nan),
+        "mae": float(np.abs(p - a).mean()),
+        "bias": float((p - a).mean()),          # 正数 = 预测偏高
+        "dir": float(((p > 0) == (a > 0)).mean()),
+        "base_neg": float((a <= 0).mean()),
+        "buckets": [],
+    }
+    m = p <= 0
+    if int(m.sum()) >= 20:
+        out["n_pred_neg"] = int(m.sum())
+        out["hit_neg"] = float((a[m] <= 0).mean())
+    for lo, hi, lab in GAP_BINS:
+        k = (p >= lo) & (p < hi)
+        if int(k.sum()):
+            out["buckets"].append((lab, int(k.sum()), float(a[k].mean()),
+                                   float(np.median(a[k]))))
+    return out
+
+
 def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     """二项比例的 Wilson 区间。n 很小时比正态近似可靠得多。"""
     if n == 0:
@@ -371,6 +413,20 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
         L.append(f"| Top3 涨停率 | {d1['Top3涨停率'].mean() * 100:.1f}%｜回测 50.1% |")
         L.append(f"| 当日基准率 | {d1['基准涨停率'].mean() * 100:.1f}%｜回测 24.9% |")
         L.append(f"| 跨日 AUC | {auc(ev['y_limit'], ev['s_5pct']):.4f}｜回测 0.7335 |")
+        # 买点规则第一道门槛是 pred_gap<=0，它准不准直接影响候选池质量，
+        # 所以单独摆一行，免得每次都要翻逐日表才知道这个数靠不靠谱。
+        gq = gap_quality(ev)
+        if gq:
+            bias_s = (f"平均偏高 {gq['bias']:.1f}pp" if gq["bias"] >= 0
+                      else f"平均偏低 {-gq['bias']:.1f}pp")
+            L.append(f"| 预期开盘准度 | 相关 {gq['corr']:.2f} · "
+                     f"MAE {gq['mae']:.1f}pp · {bias_s}"
+                     f"（{gq['n']:,} 只） |")
+            if "hit_neg" in gq:
+                L.append(f"| 低开判断 | 预测 ≤0 时实际也 ≤0："
+                         f"{gq['hit_neg'] * 100:.0f}%"
+                         f"（基准 {gq['base_neg'] * 100:.0f}%，"
+                         f"n={gq['n_pred_neg']:,}） |")
         if trades is not None and len(trades):
             done_t = trades[trades["状态"] == "已买"]
             n_trig = len(trades)
@@ -620,6 +676,25 @@ def main() -> None:
         if n_na:
             log.append(f"    另有 {n_na} 行没有版本记录 —— 存档加这一列之前生成的，"
                        "来路只能靠当时的改动日志追。")
+
+    # ---- B4 预期开盘准度 ----
+    gq = gap_quality(done)
+    if gq:
+        log.append("\n=== B4 预期开盘准度（pred_gap vs 实际开盘）===")
+        log.append(f"  样本 {gq['n']:,} 只")
+        log.append(f"  相关 {gq['corr']:.3f}   MAE {gq['mae']:.2f}pp"
+                   f"   平均偏差 {gq['bias']:+.2f}pp（正数=预测偏高）")
+        log.append(f"  符号命中 {gq['dir'] * 100:.1f}%"
+                   "（预测与实际同正或同负的比例，50% 等于瞎猜）")
+        if "hit_neg" in gq:
+            log.append(f"  预测 ≤0 的 {gq['n_pred_neg']:,} 只里，实际也 ≤0 的占 "
+                       f"{gq['hit_neg'] * 100:.1f}%")
+            log.append(f"  全样本实际 ≤0 占 {gq['base_neg'] * 100:.1f}%"
+                       "（这是不看预测也能达到的基准，超出部分才是 pred_gap 的贡献）")
+        log.append("  按预测分档看实际开盘：")
+        for lab, nb, mu, med in gq["buckets"]:
+            log.append(f"    预测 {lab:<8}{nb:>6} 只   实际均值 {mu:+6.2f}%   "
+                       f"中位 {med:+6.2f}%")
 
     # ---- C 校准 ----
     log.append("\n=== C 校准：说 60% 的那批，实际是多少 ===")
