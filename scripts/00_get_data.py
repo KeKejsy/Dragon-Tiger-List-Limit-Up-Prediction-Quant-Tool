@@ -33,7 +33,7 @@ URL = ("https://github.com/KeKejsy/Dragon-Tiger-List-Limit-Up-Prediction-Quant-T
        f"/releases/download/{RELEASE_TAG}/{ASSET}")
 
 # 建模必需（缺这些脚本 16/18 跑不了）
-NEEDED = ["dataset_v1.parquet", "seal_features.parquet", "ds1440.parquet"]
+NEEDED = ["dataset_v1.parquet", "seal_features.parquet"]
 
 PIPELINE = """\
 重跑数据管线（改特征的人必须走这条，成品数据集里没有 raw 层）：

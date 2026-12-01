@@ -40,9 +40,9 @@ python -m venv .venv
 ./.venv/Scripts/python.exe scripts/00_get_data.py --download
 ```
 
-拿到的是建模所需的三个文件：`dataset_v1.parquet`（74 特征 + 标签）、`seal_features.parquet`、`ds1440.parquet`。
+拿到的是建模所需的两份文件：`dataset_v1.parquet`（75 特征 + 标签）、`seal_features.parquet`。
 
-**约 22 MB，解压即用。** 只改模型、改标签、做回测的话，这条路够。
+**约 26 MB，解压即用。** 只改模型、改标签、做回测的话，这条路够。
 
 ### 路线 B：自己跑一遍数据管线（适合改特征/加数据源的人）
 
