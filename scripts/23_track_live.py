@@ -295,6 +295,103 @@ def calibrate_table(d: pd.DataFrame, prob: str, label: str) -> pd.DataFrame:
 WEEK = "一二三四五六日"
 
 
+# 退出规则：策略衰减时主动降档，不靠人盯盘时才发现。
+# 阈值来自独立审查（_tmp/INDEPENDENT_AUDIT.md 6.5 节）。
+STOP_WINDOW = 20          # 滚动窗口（笔）
+STOP_MIN_N = 15           # 窗口不足这么多笔就不下结论，避免上线初期误报
+STOP_STREAK_HALT, STOP_STREAK_WARN = 5, 3
+STOP_WIN_HALT, STOP_WIN_WARN = 0.55, 0.60
+STOP_MEAN_HALT, STOP_MEAN_WARN = 1.5, 3.0
+
+
+def stop_loss_state(trades: pd.DataFrame) -> dict:
+    """当前该不该继续按规则下单。
+
+    只看「已买」的笔（真正成交并结算的），按上榜日排序；连亏从最后一笔
+    往前数。滚动窗口不足 STOP_MIN_N 笔时只报状态不报警 —— 上线初期样本少，
+    报警会变成狼来了，反而让它失去意义。
+    """
+    out = {"level": "正常", "reason": [], "streak": 0,
+           "win": np.nan, "mean": np.nan, "n": 0, "n_all": 0}
+    if trades is None or not len(trades):
+        return out
+    done = trades[trades["状态"] == "已买"].sort_values("上榜日")
+    if not len(done):
+        return out
+    r = done["收益"].to_numpy(dtype=float)
+    out["n_all"] = len(r)
+
+    streak = 0
+    for v in r[::-1]:
+        if v <= 0:
+            streak += 1
+        else:
+            break
+    out["streak"] = streak
+
+    win = r[-STOP_WINDOW:]
+    out["n"] = len(win)
+    if len(win) >= STOP_MIN_N:
+        out["win"] = float((win > 0).mean())
+        out["mean"] = float(win.mean())
+
+    halt: list[str] = []
+    warn: list[str] = []
+    if streak >= STOP_STREAK_HALT:
+        halt.append(f"连续亏损 {streak} 笔（停用线 {STOP_STREAK_HALT}）")
+    elif streak >= STOP_STREAK_WARN:
+        warn.append(f"连续亏损 {streak} 笔（警戒线 {STOP_STREAK_WARN}）")
+
+    if not np.isnan(out["win"]):
+        w, m = out["win"], out["mean"]
+        if w < STOP_WIN_HALT:
+            halt.append(f"滚动 {STOP_WINDOW} 笔胜率 {w * 100:.0f}%"
+                        f"（下限 {STOP_WIN_HALT * 100:.0f}%）")
+        elif w < STOP_WIN_WARN:
+            warn.append(f"滚动 {STOP_WINDOW} 笔胜率 {w * 100:.0f}%"
+                        f"（警戒 {STOP_WIN_WARN * 100:.0f}%）")
+        if m < STOP_MEAN_HALT:
+            halt.append(f"滚动 {STOP_WINDOW} 笔均值 {m:+.1f}%"
+                        f"（下限 {STOP_MEAN_HALT:+.1f}%）")
+        elif m < STOP_MEAN_WARN:
+            warn.append(f"滚动 {STOP_WINDOW} 笔均值 {m:+.1f}%"
+                        f"（警戒 {STOP_MEAN_WARN:+.1f}%）")
+
+    out["level"] = "停用" if halt else ("警戒" if warn else "正常")
+    out["reason"] = halt or warn
+    return out
+
+
+def render_stop_state(st: dict, md: bool = True) -> list[str]:
+    """退出规则的状态条。正常也写一行 —— 让人知道系统在盯，而不是沉默。"""
+    tail = (f"已结算 {st['n_all']} 笔 · 连亏 {st['streak']} 笔"
+            + (f" · 滚动 {st['n']} 笔胜率 {st['win'] * 100:.0f}%、均值 {st['mean']:+.1f}%"
+               if not np.isnan(st["win"]) else ""))
+    if st["level"] == "停用":
+        head = f"**【停用】{'；'.join(st['reason'])}**"
+        body = ("按退出规则，**现在不要按这条规则下单**。先复核行情结构、"
+                "模型校准和成交质量，确认不是执行问题后再决定是否重启。")
+    elif st["level"] == "警戒":
+        head = f"**【警戒】{'；'.join(st['reason'])}**"
+        body = "建议减半仓位，并逐笔复核这几笔是规则失效还是执行偏差。"
+    else:
+        head = "**退出规则：正常**"
+        body = ""
+
+    if not md:
+        out = [f"  状态：{st['level']}　{tail}"]
+        if st["reason"]:
+            out[0] += f"\n  触发：{'；'.join(st['reason'])}"
+        return out
+
+    out = [f"> {head}"]
+    if body:
+        out.append(f"> {body}")
+    out.append(f"> {tail}")
+    out.append("")
+    return out
+
+
 def tomorrow_hint(trades: pd.DataFrame, allm: pd.DataFrame) -> list[str]:
     """给「今晚跑完、明早怎么操作」的答案。
 
@@ -314,6 +411,11 @@ def tomorrow_hint(trades: pd.DataFrame, allm: pd.DataFrame) -> list[str]:
         est = "（按工作日推，节假日会差一天）"
     L = ["\n=== F 明日操作（买点规则）==="]
     L.append(f"  数据日 {last.date()} → 目标日 {tgt.date()}{est}")
+    # 状态放最前面：先回答「还能不能做」，再回答「做哪只」
+    st = stop_loss_state(trades)
+    L.extend(render_stop_state(st, md=False))
+    if st["level"] == "停用":
+        L.append("  【停用】明早不要按这条规则挂单，先复核是不是规则失效。")
     tr = (trades[trades["上榜日"] == last]
           if trades is not None and len(trades) else pd.DataFrame())
     if not len(tr):
@@ -397,6 +499,10 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
     ev = allm[allm["y_limit"].notna()]
     n_day = ev["上榜日"].nunique()
     pend_day = allm[allm["y_limit"].isna()]["上榜日"].nunique()
+
+    # 退出规则放在总览之前：每天打开先看到「还能不能按规则做」，
+    # 而不是先看一堆命中率再自己判断。
+    L.extend(render_stop_state(stop_loss_state(trades)))
 
     # ---- 总览 ----
     L.append("## 总览")
