@@ -36,6 +36,13 @@ DAILY = RAW / "daily"
 MINUTE = RAW / "minute"
 PROC = ROOT / "data" / "processed"
 SEAL = PROC / "seal_features.parquet"
+HIST = PROC / "forecast_history.parquet"
+
+# 买点规则的前半段（与 23_track_live 保持一致）：P(涨停)>=60% 且预期开盘<=0。
+# 这些票需要 T+1/T+2 的日线来结算收益，但它们往往只上榜一天、早就掉出
+# backfill 窗口，不单独并进来就永远算不出 T+2。
+TRADE_P = 0.60
+TRADE_GAP = 0.0
 
 MINUTE_FIELDS = "date,time,open,high,low,close,volume,amount"
 SLEEP_SINA = 0.45
@@ -72,6 +79,37 @@ def bs_code(code: str) -> str:
 
 
 # ---------------------------------------------------------------- A 龙虎榜
+def trade_needs(all_days: list[str], lookback: int = 15) -> tuple[set[str], list[str]]:
+    """最近触发买点的股票，以及它们的日线还要补到哪一天（T+2）。
+
+    T+2 用上榜日序列往后数两天。序列末尾（T+2 还没发生）就跳过 ——
+    否则 target_end 会被推到未来，逼着每只票都白发一次请求。
+
+    限制在最近 lookback 个交易日：买点的 T+2 最多隔两天，更早的不必再管。
+    """
+    if not HIST.exists():
+        return set(), []
+    try:
+        h = pd.read_parquet(HIST, columns=["代码", "上榜日", "p_limit_cal", "pred_gap"])
+    except Exception:
+        return set(), []
+    h["上榜日"] = pd.to_datetime(h["上榜日"]).dt.strftime("%Y-%m-%d")
+    h = h[h["上榜日"].isin(all_days[-lookback:])]
+    if not len(h):
+        return set(), []
+    bt = h[(h["p_limit_cal"] >= TRADE_P) & (h["pred_gap"] <= TRADE_GAP)]
+    if not len(bt):
+        return set(), []
+    codes = set(bt["代码"].astype(str).str.zfill(6))
+    pos = {d: i for i, d in enumerate(all_days)}
+    days = []
+    for t in bt["上榜日"].unique():
+        i = pos.get(t)
+        if i is not None and i + 2 < len(all_days):
+            days.append(all_days[i + 2])
+    return codes, sorted(set(days))
+
+
 def step_lhb(days: int, backfill: int, log: list) -> tuple[set[str], list[str]]:
     """返回 (最近 backfill 个交易日的上榜股票, 这些日期)。
 
@@ -161,6 +199,15 @@ def step_lhb(days: int, backfill: int, log: list) -> tuple[set[str], list[str]]:
     sub = merged[merged["上榜日"].dt.strftime("%Y-%m-%d").isin(target)]
     codes = set(sub["代码"].unique())
     log.append(f"  回填目标：{target}（{len(codes)} 只）")
+
+    # 买点股票的日线要单独拉：它们常常只上榜一天，下一轮就掉出 backfill 窗口，
+    # 导致 23 算不出 T+1/T+2 收益（实测 2026-11-26 那批 7 笔买点里有 4 笔缺数）。
+    bt_codes, bt_days = trade_needs(all_days)
+    if bt_codes:
+        codes |= bt_codes
+        target = sorted(set(target) | set(bt_days))
+        need = "/".join(bt_days) if bt_days else "T+2 未到，只补到最新"
+        log.append(f"  买点补数：{len(bt_codes)} 只，日线补到 {need}")
     return codes, target
 
 
@@ -187,7 +234,17 @@ def step_daily(codes: set[str], target_dates: list[str], log: list) -> set[str]:
                     no_new += 1
                     continue
 
-            raw = ak.stock_zh_a_hist_sina(symbol=sina_code(code))
+            # 新浪接口偶发 ReadTimeout（实测 12 只里挂 3 只），一次失败就整只跳过
+            # 太脆 —— 尤其买点补数只有十几只，挂一只就少一笔结算。退避重试两次。
+            raw = None
+            for _try in range(3):
+                try:
+                    raw = ak.stock_zh_a_hist_sina(symbol=sina_code(code))
+                    break
+                except Exception:
+                    if _try == 2:
+                        raise
+                    time.sleep(1.5 * (_try + 1))
             if raw is None or len(raw) <= 30:
                 failed.append(code)
                 continue
