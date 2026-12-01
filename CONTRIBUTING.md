@@ -25,7 +25,7 @@ git clone https://github.com/KeKejsy/Dragon-Tiger-List-Limit-Up-Prediction-Quant
 cd Dragon-Tiger-List-Limit-Up-Prediction-Quant-Tool
 python -m venv .venv
 ./.venv/Scripts/python.exe -m pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple
-./.venv/Scripts/python.exe -m unittest discover tests   # 应输出 131 passed
+./.venv/Scripts/python.exe -m unittest discover tests   # 应输出 Ran 141 tests ... OK
 ```
 
 代码到这一步就能跑测试了，但**跑模型还缺数据**。
