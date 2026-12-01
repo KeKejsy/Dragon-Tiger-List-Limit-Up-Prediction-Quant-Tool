@@ -158,6 +158,69 @@ def trading_days() -> tuple[dict, dict]:
     return nxt, nxt2
 
 
+OUTCOME_COLS = ("gap", "ret_t1")   # 存档里要回填的实际结果列
+
+
+def sync_outcomes(allm: pd.DataFrame, log: list) -> None:
+    """把已结算的实际结果写回预测存档。
+
+    存档原来只存预测，每次对账都得跟数据集再 merge 一遍。把实际跳空和次日
+    涨跌落回去之后，存档自己就是完整记录 —— 三年后翻出来，不用依赖当时的
+    数据集还在不在、字段有没有改过。
+
+    只补空值：补跑写进去的数和这里算的应该是同一个，如果不一样，说明源数据
+    被改过，保留第一次落地的那份，才符合「存档」的定义。
+    """
+    if not HIST.exists() or not len(allm):
+        return
+    cols = [c for c in ("代码", "上榜日", *OUTCOME_COLS) if c in allm.columns]
+    got = (allm[allm["y_limit"].notna()][cols]
+           .dropna(subset=[c for c in OUTCOME_COLS if c in cols], how="all")
+           .drop_duplicates(["代码", "上榜日"]))
+    if not len(got) or not set(OUTCOME_COLS) & set(got.columns):
+        return
+
+    h = pd.read_parquet(HIST)
+    if not len(h):
+        return
+    h["上榜日"] = pd.to_datetime(h["上榜日"])
+    h["代码"] = h["代码"].astype(str).str.zfill(6)
+    n0 = len(h)
+
+    add = got.rename(columns={c: f"__{c}" for c in OUTCOME_COLS if c in got.columns})
+    try:
+        mg = h.merge(add, on=["代码", "上榜日"], how="left", validate="1:1")
+    except Exception as e:                      # 存档有重复键时宁可不动
+        log.append(f"  存档回填跳过：{type(e).__name__}（键不唯一）")
+        return
+
+    filled_total = 0
+    for c in OUTCOME_COLS:
+        key = f"__{c}"
+        if key not in mg.columns:
+            continue
+        new = mg.pop(key)
+        if c not in mg.columns:
+            mg[c] = new
+            n = int(new.notna().sum())
+            if n:
+                log.append(f"  存档新增列 {c}: {n} 行有值")
+                filled_total += n
+            continue
+        need = mg[c].isna() & new.notna()
+        n = int(need.sum())
+        if n:
+            mg.loc[need, c] = new[need]
+            log.append(f"  存档回填 {c}: {n} 行")
+            filled_total += n
+
+    if len(mg) != n0:
+        log.append(f"  存档回填跳过：行数 {n0} → {len(mg)} 不一致")
+        return
+    if filled_total:
+        mg.to_parquet(HIST, index=False)
+
+
 def find_trades(hist: pd.DataFrame) -> pd.DataFrame:
     """扫存档里的买点：P>=60% 且 pred_gap<=0，并回填 T+1/T+2 的真实开盘。
 
@@ -680,6 +743,8 @@ def main() -> None:
     args = ap.parse_args()
 
     done, allm, log = load(args.exclude_extreme)
+    # 顺手把已经出来的实际结果写回存档，以后对账不再依赖数据集是否还在
+    sync_outcomes(allm, log)
     trades = find_trades(allm)
     log.insert(0, "=== 实盘跟踪：存档预测 vs 事后实际 ===")
 

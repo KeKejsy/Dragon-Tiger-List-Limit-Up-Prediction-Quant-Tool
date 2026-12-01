@@ -388,10 +388,14 @@ def _finish_forecast(got: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
     # 存档：这是唯一事后补不回来的东西（模型衰减只能靠它判断）
     # 必须存「排序分数」和「当日口径」，否则事后验证复现不了生产排序，
     # 也分不清哪些天是极端日回退、哪些是正常全池 —— 混在一起算命中率会失真。
+    #
+    # gap / ret_t1 是 T+1 的实际结果，真落盘当天拿不到（那时还没开盘），
+    # 补跑时数据集里已经有值，顺手带上；真落盘的那些由 23_track_live 事后回填。
+    # 存进去以后，对账不必每次都跟 dataset 再 merge 一遍。
     keep = [c for c in ("代码", "名称", "上榜日", "收盘价", "f_pct_chg", "p_zt_streak",
                         "s_is_zt", "p_is_zt", "s_seal_ratio", "s_5pct",
                         "p_limit_cal", "p_5pct_cal", "pred_gap",
-                        "in_core_pool") if c in got.columns]
+                        "in_core_pool", "gap", "ret_t1") if c in got.columns]
     rec = got[keep].copy()
     rec["rank"] = rec["s_5pct"].rank(ascending=False, method="first").astype(int)
     rec["n_candidates"] = len(rec)
