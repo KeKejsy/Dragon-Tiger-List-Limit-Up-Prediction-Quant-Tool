@@ -6,6 +6,12 @@
 
 断点续传：以 parquet 文件存在为准（一只票一个文件），中断重跑自动跳过。
 输出：data/raw/minute/{sh.600814}.parquet
+
+注意（2026-12-02）：以前这里按 reason_type 只拉「涨幅偏离7」的票，导致现有库里
+43% 的样本没有封板特征（换手率榜缺 71%、跌幅榜缺 92%）。过滤已删除，但**已有文件
+只包含单日涨幅榜那几天的窗口**，21 的增量只补最新一天，不会回头补历史。
+要把历史补齐必须删掉这些文件重拉（3,250 只 × 区间，几小时）。那不是修 bug，
+是改特征值 —— 会改变所有 s_* 特征、需要重训，和冻结批一起做。
 """
 import socket
 import sys
@@ -74,7 +80,10 @@ def fetch_range(code: str, start: str, end: str, max_attempt=3):
 
 def main():
     lhb = pd.read_parquet(ROOT / "data" / "raw" / "lhb" / "lhb_main_board.parquet")
-    lhb = lhb[lhb["reason_type"] == "涨幅偏离7"].copy()
+    # 不要按 reason_type 过滤。以前这里只留「涨幅偏离7」，那是核心池单日榜的
+    # 子集；实盘走全池后，候选里还有换手率榜、振幅榜、跌幅榜、三日榜。
+    # 只拉单日榜的结果是封板特征（s_*）缺掉约 40% 的样本 —— 三日榜占核心池 59.6%，
+    # 而那些票的分钟线一条都没有，05 组装时 s_ 列整片为空。
     lhb["上榜日"] = lhb["上榜日"].astype(str)
     lhb["bs_code"] = lhb["代码"].map(lambda c: ("sh." if c.startswith("6") else "sz.") + c)
 

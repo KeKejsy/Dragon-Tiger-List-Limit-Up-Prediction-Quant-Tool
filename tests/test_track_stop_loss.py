@@ -182,5 +182,37 @@ class TestTradeReturn(unittest.TestCase):
                                track.trade_return(10.0, 11.0, cost=track.COST_PCT)[0])
 
 
+class TestExRightSplicing(unittest.TestCase):
+    """除权日不能用 T2开/T1开 直接相除。"""
+
+    def test_no_ex_right_equals_naive(self):
+        # 平常日子 pc2 == c1，两段式和直接相除必须一样
+        net, gross = track.trade_return(10.0, 11.0, c1=10.5, pc2=10.5)
+        self.assertAlmostEqual(gross, (11.0 / 10.0 - 1) * 100, places=9)
+        self.assertAlmostEqual(net, track.trade_return(10.0, 11.0)[0], places=9)
+
+    def test_ten_for_ten_is_not_a_crash(self):
+        # T1 收盘 10.5，10 送 10 → 次日 preclose 5.25、开盘 5.5，实际涨 10%
+        _, gross = track.trade_return(10.0, 5.5, c1=10.5, pc2=5.25)
+        self.assertAlmostEqual(gross, 10.0, places=6)
+        # 直接相除会记成 -45%，一次就把均值打到停用线以下
+        naive = (5.5 / 10.0 - 1) * 100
+        self.assertLess(naive, -40)
+
+    def test_split_with_drop(self):
+        # T1 买入 10.0、收盘 10.0；10 送 10 → T+2 前收 5.0，开盘 4.75（跌 5%）
+        _, gross = track.trade_return(10.0, 4.75, c1=10.0, pc2=5.0)
+        self.assertAlmostEqual(gross, -5.0, places=6)
+
+    def test_zero_preclose_falls_back(self):
+        # preclose 缺失/为 0 时退回简单比值，不能除零
+        net, gross = track.trade_return(10.0, 11.0, c1=10.5, pc2=0.0)
+        self.assertAlmostEqual(gross, 10.0, places=9)
+
+    def test_missing_close_falls_back(self):
+        net, gross = track.trade_return(10.0, 11.0)
+        self.assertAlmostEqual(gross, 10.0, places=9)
+
+
 if __name__ == "__main__":
     unittest.main()

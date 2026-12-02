@@ -42,15 +42,26 @@ BUY_GAP_MAX = 3.0
 COST_PCT = 0.3
 
 
-def trade_return(o1: float, o2: float, cost: float = COST_PCT) -> tuple[float, float]:
+def trade_return(o1: float, o2: float, cost: float = COST_PCT,
+                 c1: float | None = None, pc2: float | None = None
+                 ) -> tuple[float, float]:
     """开盘买、T+2 开盘卖的一次交易，返回 (净收益%, 毛收益%)。
 
-    成本按「双边都从成交额里扣」算：`(1+r)*(1-c) - 1`，不是简单减 c。
+    除权日必须拆两段算：`(T1收/T1开) × (T2开/T2前收) - 1`。
+    直接 `T2开/T1开` 会把 10 送 10 记成 -50%，一次就把均值打到停用线以下。
+    `T2前收` 是交易所口径（除权后调整过的），拿它当桥梁就自动衔接了除权；
+    停牌/缺数据时传 None，退回简单比值。
+
+    成本按「两边都从成交额里扣」算：`ratio*(1-c) - 1`，不是简单减 c。
     单笔 10% 时两者差 0.03pp，看着无所谓；但止损判定是拿这些数比阈值，
     口径写错一次就要重算所有历史。
     """
-    gross = (o2 / o1 - 1) * 100
-    net = ((o2 / o1) * (1 - cost / 100) - 1) * 100
+    if c1 is not None and pc2 is not None and pc2 > 0:
+        ratio = (c1 / o1) * (o2 / pc2)
+    else:
+        ratio = o2 / o1
+    gross = (ratio - 1) * 100
+    net = (ratio * (1 - cost / 100) - 1) * 100
     return net, gross
 
 # 纸面跟踪：独立审查的网格最优是 P>=70% 且 pred_gap<=-1，但那是从同一批数据里
@@ -71,10 +82,10 @@ ACTUAL_OPEN_FROM = pd.Timestamp("2026-12-01")
 # 现在的值全部从 forecast_oos.parquet 按全池重算，与 16 的 Top-K 表逐位一致：
 #   top*k  = 按日取 s_5pct 前 k 名，笔数口径命中率（943/2829 笔）
 #   pool   = 全部 36,096 行的基准涨停率
-#   auc*   = pooled AUC，与下面 a_lim / a_5 的算法一致，可直接比
-# 注：P1-7 会把两边一起换成 p_limit_cal，届时 auc_limit 要同步改成 0.8044。
+#   auc*   = pooled AUC，与下面 a_lim / a_5 的算法一致，可直接比：
+#            auc_limit 用 p_limit_cal（绝对概率），auc_5pct 用 s_5pct（组内排序分）
 BACKTEST = {"top1_limit": 0.657, "top3_limit": 0.563, "top1_5pct": 0.710,
-            "auc_limit": 0.7972, "auc_5pct": 0.7307, "pool_limit": 0.166}
+            "auc_limit": 0.8044, "auc_5pct": 0.7307, "pool_limit": 0.166}
 
 
 GAP_BINS = [(-np.inf, -3.0, "≤-3%"), (-3.0, -1.0, "-3~-1%"),
@@ -259,11 +270,12 @@ def find_trades(hist: pd.DataFrame, p_min: float | None = None,
                 gap_max: float | None = None) -> pd.DataFrame:
     """扫存档里的买点：P>=60% 且 pred_gap<=0，并回填 T+1/T+2 的真实开盘。
 
-    三态：
+    四态：
       已买     实际开盘 <= 3%，T+2 已出结果，有收益
-      待回填   已触发但 T+2 还没到（明天的报告会自动补上）
+      待回填   已触发但 T+1 还没到（明天的报告会自动补上）
       不买     实际开盘 > 3%，按规则放弃
-      停牌     T+1 没有 K 线
+      停牌     T+1 那天真的没有交易（日线跨过了这天，就是没这根 K）
+      缺数据   日线还没更新到 T+1 —— 是数据问题，不是「你错过了一笔」
     """
     if not len(hist):
         return pd.DataFrame()
@@ -289,15 +301,32 @@ def find_trades(hist: pd.DataFrame, p_min: float | None = None,
                          if pd.notna(close) else np.nan),
             "状态": "待回填",
         }
+        # 极端日不进买点。16 那天已经判定「全池外推不可信」并回退到核心池，
+        # 但概率本身仍是全池模型给的、系统性偏高几个点 —— 一只被抬到 60% 以上的票
+        # 会直接混进买点清单。目前 0/69 笔是巧合（极端日候选只剩 4 只、P 都不到 60%），
+        # 不是结构性保证。
+        if "extreme" in r.index and r.get("extreme") == 1:
+            rec["状态"] = "极端日"
+            rows.append(rec)
+            continue
         fp = DAILY / f"{r['代码']}.parquet"
         if not fp.exists() or t1 is None:
             rows.append(rec)
             continue
-        k = pd.read_parquet(fp, columns=["date", "open", "preclose"])
+        k = pd.read_parquet(fp, columns=["date", "open", "close", "preclose"])
         k["date"] = pd.to_datetime(k["date"]).dt.normalize()
         k = k.drop_duplicates("date").set_index("date")
         if t1 not in k.index:
-            rec["状态"] = "停牌"
+            # 不能说「停牌」了事。raw/daily 是按需更新的（只更新上榜股），
+            # 网络超时漏补也会走到这里 —— 把「数据没更新」说成「停牌，买不到」
+            # 会让人以为错过了一笔交易。用日线的覆盖范围来区分：
+            #   日线已经跨过 T+1 却没有这天 → 当天真没交易（停牌）
+            #   日线还没到 T+1           → 数据问题，且要看日期到没到
+            today = pd.Timestamp.now().normalize()
+            if t1 > k.index.max():
+                rec["状态"] = "缺数据" if t1 < today else "待回填"
+            else:
+                rec["状态"] = "停牌"
             rows.append(rec)
             continue
         o1 = float(k.loc[t1, "open"])
@@ -314,8 +343,10 @@ def find_trades(hist: pd.DataFrame, p_min: float | None = None,
         else:
             o2 = float(k.loc[t2, "open"])
             rec["T2开"] = o2
-            # 毛收益留着做对照；收益扣双边成本，止损判定用净的
-            rec["收益"], rec["毛收益"] = trade_return(o1, o2)
+            # 毛收益留着做对照；收益扣双边成本，止损判定用净的。
+            # 传 T1收盘 / T2前收 是为了除权日能拆两段，不是多此一举。
+            rec["收益"], rec["毛收益"] = trade_return(
+                o1, o2, c1=float(k.loc[t1, "close"]), pc2=float(k.loc[t2, "preclose"]))
             rec["状态"] = "已买"
         rows.append(rec)
     return pd.DataFrame(rows).sort_values("上榜日").reset_index(drop=True)
@@ -503,7 +534,7 @@ def oos_stop_state() -> dict | None:
         if code not in cache:
             fp = DAILY / f"{code}.parquet"
             if fp.exists():
-                k = pd.read_parquet(fp, columns=["date", "open"])
+                k = pd.read_parquet(fp, columns=["date", "open", "close", "preclose"])
                 k["date"] = pd.to_datetime(k["date"]).dt.normalize()
                 cache[code] = (k.drop_duplicates("date")
                                 .sort_values("date").reset_index(drop=True))
@@ -521,7 +552,9 @@ def oos_stop_state() -> dict | None:
         o1, o2 = float(k.loc[i + 1, "open"]), float(k.loc[i + 2, "open"])
         if o1 <= 0:
             continue
-        net, _ = trade_return(o1, o2)
+        # 与 find_trades 同一套除权衔接口径，否则两个口径会算成两套收益
+        net, _ = trade_return(o1, o2, c1=float(k.loc[i + 1, "close"]),
+                              pc2=float(k.loc[i + 2, "preclose"]))
         rows.append({"上榜日": day, "状态": "已买", "收益": net})
 
     _OOS_CACHE = stop_loss_state(pd.DataFrame(rows)) if rows else None
@@ -652,8 +685,15 @@ def tomorrow_hint(trades: pd.DataFrame, allm: pd.DataFrame,
         L.append("  【停用】明早不要按这条规则挂单，先复核是不是规则失效。")
     tr = (trades[trades["上榜日"] == last]
           if trades is not None and len(trades) else pd.DataFrame())
+    ext = tr[tr["状态"] == "极端日"] if len(tr) else tr
+    tr = tr[tr["状态"] != "极端日"] if len(tr) else tr
     if not len(tr):
         L.append("  没有买点：没有同时满足「P≥60%」和「预期开盘≤0」的票。")
+        if len(ext):
+            names = "、".join(f"{r['代码']} {str(r['名称'])[:4]}"
+                             f"（P {r['P'] * 100:.0f}%）" for _, r in ext.iterrows())
+            L.append(f"  ⚠ 另有 {len(ext)} 只满足阈值但被极端日规则拦下：{names}")
+            L.append("    极端日全池模型外推，概率系统性偏高，不能当买点。")
         L.append("  明天不用挂单。")
         L.extend(_paper_line(paper, last))
         return L
@@ -665,6 +705,10 @@ def tomorrow_hint(trades: pd.DataFrame, allm: pd.DataFrame,
             L.append(f"      9:15–9:20 挂限价买单 {r['竞价上限']:.2f}"
                      f"（= 数据日收盘 {r['收盘价']:.2f} ×1.03）"
                      f"；开盘价高于它就不成交，必须撤单")
+    if len(ext):
+        names = "、".join(f"{r['代码']} {str(r['名称'])[:4]}"
+                         f"（P {r['P'] * 100:.0f}%）" for _, r in ext.iterrows())
+        L.append(f"  ⚠ 另有 {len(ext)} 只满足阈值但被极端日规则拦下，不要挂：{names}")
     L.append("  【要盯盘，不是自动执行】9:25 未成交的委托不会自动撤销，会留在盘口进 9:30 连续竞价：")
     L.append("    · 9:15–9:20 可挂可撤：参考价超过上面价格，立刻撤")
     L.append("    · 9:20–9:25 不可撤单，挂进去就锁死，只能等 9:25 撮合")
@@ -698,6 +742,8 @@ def render_trade_block(tr: pd.DataFrame) -> list[str]:
             res = "停牌，买不到"
         elif st == "缺数据":
             res = "日线未更新，算不出"
+        elif st == "极端日":
+            res = "极端日，全池外推不买"
         else:
             res = "待 T+2 回填"
         L.append(f"| {r['代码']} | {str(r['名称'])[:6]} | {r['P'] * 100:.0f}% | "
@@ -946,8 +992,9 @@ def main() -> None:
     sync_outcomes(allm, log)
     trades = find_trades(allm)
     # 纸面组合的阈值更严，候选必然是主策略的子集 —— 直接在结果上过滤，
-    # 不必再扫一遍存档、重读一遍日线。
-    paper = (trades[(trades["P"] >= PAPER_P) & (trades["pred_gap"] <= PAPER_GAP)]
+    # 不必再扫一遍存档、重读一遍日线。极端日同样排除（概率不可信）。
+    paper = (trades[(trades["P"] >= PAPER_P) & (trades["pred_gap"] <= PAPER_GAP)
+                    & (trades["状态"] != "极端日")]
              if len(trades) else trades)
     log.insert(0, "=== 实盘跟踪：存档预测 vs 事后实际 ===")
 
@@ -991,11 +1038,18 @@ def main() -> None:
                f"  | 回测全池 {BACKTEST['pool_limit']*100:.1f}%")
     log.append(f"  Top1 次日均涨 {day['Top1次日涨幅'].mean():+5.2f}%")
 
-    a_lim = auc(done["y_limit"], done["s_5pct"])
+    # 两条 AUC 用不同分数，各自对标同口径的基准：
+    #   涨停 → p_limit_cal（校准后的绝对概率，跨日可比）
+    #   ≥5%  → s_5pct（LambdaRank 组内相对分，跨日尺度会漂移，只能自比自己）
+    # 以前涨停那条也用 s_5pct 算，于是「0.7659 vs 回测 0.7335」既低估了自己，
+    # 又在拿两种分数对比 —— 数字能看，意思看不懂。
+    a_lim = auc(done["y_limit"], done["p_limit_cal"])
     a_5 = auc(done["y_5pct"], done["s_5pct"])
     log.append(f"\n  跨日汇总 AUC（把所有天的样本堆起来算，样本 {len(done):,} 条）：")
-    log.append(f"    P(涨停)   {a_lim:.4f}  | 回测 {BACKTEST['auc_limit']:.4f}")
-    log.append(f"    P(≥5%)    {a_5:.4f}  | 回测 {BACKTEST['auc_5pct']:.4f}")
+    log.append(f"    P(涨停)   {a_lim:.4f}  | 回测 {BACKTEST['auc_limit']:.4f}"
+               f"　（都用 p_limit_cal，绝对概率口径）")
+    log.append(f"    P(≥5%)    {a_5:.4f}  | 回测 {BACKTEST['auc_5pct']:.4f}"
+               f"　（都用 s_5pct，组内排序分口径，不能和上面横比）")
     log.append("    AUC 是这里最灵敏的指标：每天 30 只 × 20 天就有 600 个观测，")
     log.append("    比只看 Top1（每天 1 个观测）能早得多地发现排序变差。")
 

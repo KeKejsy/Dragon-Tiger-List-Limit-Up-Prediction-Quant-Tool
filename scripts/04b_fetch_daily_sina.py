@@ -42,6 +42,42 @@ def sina_code(code: str) -> str:
     return ("sh" if code.startswith("6") else "sz") + code
 
 
+def normalize(raw: pd.DataFrame, code: str) -> pd.DataFrame | None:
+    """把新浪原始表整成与 04（东财）同 schema 的日线。抽出来是为了能单测单位换算。"""
+    if raw is None or len(raw) <= 30:
+        return None
+    d = raw.copy()
+    d["date"] = pd.to_datetime(d["date"])
+    d = d.sort_values("date").reset_index(drop=True)
+    for c in ("open", "high", "low", "close", "volume", "amount"):
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+
+    # 新浪 volume 单位是「股」，东财是「手」，差 100 倍。必须换算成手。
+    # 只做比值也不行：混源文件里「当日(股)/前5日均量(手)」会虚高 100 倍，
+    # 量比直接变成 120，模型会误判成「放量 80 倍 = 必涨停」。
+    # 与 21_update_latest.py 的增量路径保持同一写法，否则两条路建出来的库不一致。
+    d["volume"] = (d["volume"] / 100).round()
+
+    d["preclose"] = d["close"].shift(1)
+    d = d[(d["date"] >= pd.Timestamp(START)) & (d["date"] <= pd.Timestamp(END))].copy()
+    d = d[d["preclose"].notna()]
+    if len(d) < 60:
+        return None
+
+    d["pct_chg"] = (d["close"] / d["preclose"] - 1) * 100
+    d["chg"] = d["close"] - d["preclose"]
+    d["amplitude"] = (d["high"] - d["low"]) / d["preclose"] * 100
+    d["turn"] = pd.to_numeric(d.get("turnover"), errors="coerce") * 100
+    d["float_cap"] = d["close"] * pd.to_numeric(d.get("outstanding_share"), errors="coerce")
+    d["code"] = code
+    d["src"] = "sina"
+    d["date"] = d["date"].dt.strftime("%Y-%m-%d")
+
+    cols = ["code", "date", "open", "high", "low", "close", "preclose",
+            "volume", "amount", "amplitude", "pct_chg", "chg", "turn", "float_cap", "src"]
+    return d[[c for c in cols if c in d.columns]]
+
+
 def fetch_one(code: str) -> tuple[pd.DataFrame | None, str]:
     import akshare as ak
 
@@ -49,31 +85,8 @@ def fetch_one(code: str) -> tuple[pd.DataFrame | None, str]:
         raw = ak.stock_zh_a_hist_sina(symbol=sina_code(code))
         if raw is None or len(raw) <= 30:
             return None, "empty"
-
-        d = raw.copy()
-        d["date"] = pd.to_datetime(d["date"])
-        d = d.sort_values("date").reset_index(drop=True)
-        for c in ("open", "high", "low", "close", "volume", "amount"):
-            d[c] = pd.to_numeric(d[c], errors="coerce")
-
-        d["preclose"] = d["close"].shift(1)
-        d = d[(d["date"] >= pd.Timestamp(START)) & (d["date"] <= pd.Timestamp(END))].copy()
-        d = d[d["preclose"].notna()]
-        if len(d) < 60:
-            return None, "empty"
-
-        d["pct_chg"] = (d["close"] / d["preclose"] - 1) * 100
-        d["chg"] = d["close"] - d["preclose"]
-        d["amplitude"] = (d["high"] - d["low"]) / d["preclose"] * 100
-        d["turn"] = pd.to_numeric(d.get("turnover"), errors="coerce") * 100
-        d["float_cap"] = d["close"] * pd.to_numeric(d.get("outstanding_share"), errors="coerce")
-        d["code"] = code
-        d["src"] = "sina"
-        d["date"] = d["date"].dt.strftime("%Y-%m-%d")
-
-        cols = ["code", "date", "open", "high", "low", "close", "preclose",
-                "volume", "amount", "amplitude", "pct_chg", "chg", "turn", "float_cap", "src"]
-        return d[[c for c in cols if c in d.columns]], "ok"
+        out = normalize(raw, code)
+        return (out, "ok") if out is not None else (None, "empty")
     except Exception as e:
         name = type(e).__name__
         return None, f"error:{name}"

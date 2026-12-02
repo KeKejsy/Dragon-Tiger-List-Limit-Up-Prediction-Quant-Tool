@@ -197,12 +197,21 @@ def merge_lhb(old: pd.DataFrame, new: pd.DataFrame,
     return out[[c for c in cols if c in out.columns]]
 
 
-def step_lhb(days: int, backfill: int, log: list) -> tuple[set[str], list[str]]:
-    """返回 (最近 backfill 个交易日的上榜股票, 这些日期)。
+def step_lhb(days: int, backfill: int,
+             log: list) -> tuple[set[str], list[str], set[str]]:
+    """返回 (上榜股票, 目标日期, 买点股票)，三样分开给。
 
     注意：返回的**不是**"本次新增的股票"。第一遍补完 11-27 之后，第二遍再跑
     "新增"就是空的，会导致后面几步全部跳过、断点续不上。所以目标永远是
     "主表最后 N 个交易日"，缺什么补什么。
+
+    为什么买点股票要单独返回（不再并进 codes）：
+        它们常常只上榜一天，下一轮就掉出 backfill 窗口，日线会停在上榜日之前，
+        23 就算不出 T+1/T+2 收益 —— 所以**日线必须补**。
+        但它们不需要分钟线：买点收益只用 T+1/T+2 的**开盘价**，那是日线字段；
+        封板特征也只在预测当天有用。并进去的结果是每天给几十只没上榜的票
+        白拉 baostock 分钟线（2026-12-01 实测多花约 4 分钟，且 baostock
+        最容易在这步挂起）。
     """
     import akshare as ak
 
@@ -291,13 +300,13 @@ def step_lhb(days: int, backfill: int, log: list) -> tuple[set[str], list[str]]:
 
     # 买点股票的日线要单独拉：它们常常只上榜一天，下一轮就掉出 backfill 窗口，
     # 导致 23 算不出 T+1/T+2 收益（实测 2026-11-26 那批 7 笔买点里有 4 笔缺数）。
+    # 但它们只需要日线，不需要分钟线 —— 收益只用开盘价，封板特征只在预测当天有用。
     bt_codes, bt_days = trade_needs(all_days)
     if bt_codes:
-        codes |= bt_codes
         target = sorted(set(target) | set(bt_days))
         need = "/".join(bt_days) if bt_days else "T+2 未到，只补到最新"
         log.append(f"  买点补数（近半年窗口）：{len(bt_codes)} 只，日线补到 {need}")
-    return codes, target
+    return codes, target, bt_codes
 
 
 # ---------------------------------------------------------------- B 日线
@@ -602,10 +611,12 @@ def main():
 
     log = [f"=== Step 21: 增量补数  {datetime.now():%Y-%m-%d %H:%M} ==="]
 
-    codes, dates = step_lhb(args.days, args.backfill_days, log)
+    codes, dates, bt_codes = step_lhb(args.days, args.backfill_days, log)
     if not args.skip_daily:
-        step_daily(codes, dates, log)
+        # 日线要带上买点股票（它们的 T+1/T+2 开盘价是算收益的唯一来源）
+        step_daily(codes | bt_codes, dates, log)
     if not args.skip_minute:
+        # 分钟线只要当轮在榜的票。买点股票不进来 —— 白拉几十只，还最容易挂起。
         step_minute(codes, dates, log)
         # 封板特征按「本次涉及的股票」算，不能只传 step_minute 的返回值：
         # 分钟线早就是最新的时候 got 是空集，但那几天的封板特征照样缺。
