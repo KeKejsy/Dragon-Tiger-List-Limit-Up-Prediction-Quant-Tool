@@ -91,12 +91,16 @@ ACTUAL_OPEN_FROM = pd.Timestamp("2026-12-01")
 # 可实盘走的是全池 —— 报告里「Top1 68.3% vs 回测 59.8%」看着超额 +8.5pp，
 # 真实只有 +1pp。这种虚高最容易让人误以为模型还在超预期发挥。
 # 现在的值全部从 forecast_oos.parquet 按全池重算，与 16 的 Top-K 表逐位一致：
-#   top*k  = 按日取 s_5pct 前 k 名，笔数口径命中率（943/2829 笔）
-#   pool   = 全部 36,096 行的基准涨停率
+#   top*k  = 按日取 s_5pct 前 k 名，笔数口径命中率（944/2832 笔）
+#   pool   = 全部 36,152 行的基准涨停率
 #   auc*   = pooled AUC，与下面 a_lim / a_5 的算法一致，可直接比：
 #            auc_limit 用 p_limit_cal（绝对概率），auc_5pct 用 s_5pct（组内排序分）
-BACKTEST = {"top1_limit": 0.657, "top3_limit": 0.563, "top1_5pct": 0.710,
-            "auc_limit": 0.8044, "auc_5pct": 0.7307, "pool_limit": 0.166}
+#
+# 这组数会随数据增长漂：每多一个交易日，样本 +30~50 行，六个数在小数点后第四位动。
+# 所以 test_backtest_constants 用的是 ±0.01 的容差，不是逐位相等 —— 它要拦的是
+# 「拿错口径/手写死数字」，不是拦数据变多。真漂到超过 1pp，说明该重新核一遍了。
+BACKTEST = {"top1_limit": 0.6568, "top3_limit": 0.5625, "top1_5pct": 0.7108,
+            "auc_limit": 0.8039, "auc_5pct": 0.7302, "pool_limit": 0.1656}
 
 
 GAP_BINS = [(-np.inf, -3.0, "≤-3%"), (-3.0, -1.0, "-3~-1%"),

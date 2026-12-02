@@ -50,6 +50,60 @@ SLEEP_SINA = 0.45
 PAD_DAYS = 7          # 新股没有分钟线时，按上榜日 ±7 天拉
 MINUTE_TIMEOUT = 25   # 单次分钟线拉取的硬超时（秒）
 MINUTE_RETRY = 5      # 单只票最多重试几次
+MAX_MINUTE_WINDOWS = 8  # 单只票一轮最多补几段（上榜次数极多的票会拆出几十段）
+MINUTE_LOOKBACK_DAYS = 90  # 已有文件时只补最近这么多天内的缺口，不回头补几年
+BS_SESSION_TIMEOUT = 10  # login / logout 的硬超时：坏连接上这两个调用会永久阻塞
+
+
+def minute_windows(dates: list[str], have: set[str], today: str,
+                   exists: bool) -> tuple[list[tuple[str, str]], int]:
+    """把「这只票缺哪些上榜日」拆成要请求的时间段，返回 (窗口, 被砍掉的段数)。
+
+    只补「上榜日里文件还没有的那几天」，各前后 ±PAD_DAYS —— **不能**写成
+    「从文件最后一天一直拉到今天」。
+
+    反例（2026-12-02 晚上真实踩到）：000544 的分钟线停在 2022-07-15，2026-12-02
+    又上榜了一次。按「到 today」算，那段是 4 年半、5 万多根 5 分钟线，baostock 直接回
+
+        Error -5 while decompressing data: incomplete or truncated stream
+
+    25 秒硬超时后进重试，而重试路径里的 `bs.logout()` 又卡在这条坏连接上不返回，
+    于是「重试」变成「整晚不动」，连最后的报告都打不出来 —— daily.bat 连挂三次。
+
+    `exists=True`（已有文件）时只看最近 MINUTE_LOOKBACK_DAYS 内的缺口：一只 2020 年
+    上过榜、2026 年又上来的票否则会拆出十几段跨年窗口，逐段去补 2020 年的分钟线，
+    既慢又没意义（那几年的封板特征本来就大面积缺失，见 02_fetch_minute 的说明）。
+    `exists=False`（从零建）时按全部上榜日补，保证重建出来的库是完整的。
+    """
+    if exists:
+        floor = (pd.Timestamp(today)
+                 - pd.Timedelta(days=MINUTE_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+        missing = [d for d in dates if d not in have and d >= floor]
+    else:
+        missing = list(dates)
+
+    wins: list[tuple[str, str]] = []
+    for d in missing:
+        dt = pd.to_datetime(d)
+        s = (dt - timedelta(days=PAD_DAYS)).strftime("%Y-%m-%d")
+        e = (dt + timedelta(days=PAD_DAYS)).strftime("%Y-%m-%d")
+        if e > today:
+            e = today
+        if s > today:
+            continue
+        # 只在真重叠时合并（严格小于，不留 1 天的余量）。
+        # 留余量会把「每 14 天上一次榜」的票一段段串起来 —— 一年下来合成一个
+        # 350 天的巨大窗口，又回到大查询超时的老路上。
+        if wins and pd.to_datetime(s) < pd.to_datetime(wins[-1][1]):
+            wins[-1] = (wins[-1][0], max(wins[-1][1], e))
+        else:
+            wins.append((s, e))
+
+    dropped = 0
+    if len(wins) > MAX_MINUTE_WINDOWS:
+        dropped = len(wins) - MAX_MINUTE_WINDOWS
+        wins = wins[-MAX_MINUTE_WINDOWS:]
+    return wins, dropped
 
 
 def run_with_timeout(fn, timeout: float):
@@ -422,14 +476,15 @@ def step_minute(codes: set[str], lhb_dates: list[str], log: list) -> set[str]:
 
     log.append(f"\n[C] 分钟线：{len(codes)} 只中 {len(todo)} 只待补（目标 {target_end}）")
 
-    lg = bs.login()
-    if lg.error_code != "0":
-        log.append(f"\n[C] [!] baostock 登录失败 {lg.error_code}")
+    lg, err = run_with_timeout(bs.login, BS_SESSION_TIMEOUT)
+    if lg is None or lg.error_code != "0":
+        why = err if lg is None else f"{lg.error_code} {lg.error_msg}"
+        log.append(f"\n[C] [!] baostock 登录失败（{why}）")
         return set()
 
     old_lhb = pd.read_parquet(LHB_MB)
     old_lhb["上榜日"] = pd.to_datetime(old_lhb["上榜日"]).dt.strftime("%Y-%m-%d")
-    updated, failed = set(), []
+    updated, failed, skipped = set(), [], 0
     dead_streak = 0
     today = date.today().strftime("%Y-%m-%d")
 
@@ -438,33 +493,28 @@ def step_minute(codes: set[str], lhb_dates: list[str], log: list) -> set[str]:
             bcode = bs_code(code)
             fp = MINUTE / f"{bcode}.parquet"
 
-            # 该拉哪一段：有文件就从它最后一天往前一天开始；没文件就按上榜日 ±7 天
+            cur = pd.DataFrame()
+            have: set[str] = set()
             if fp.exists():
                 cur = pd.read_parquet(fp)
                 cur["date"] = pd.to_datetime(cur["date"]).dt.strftime("%Y-%m-%d")
-                start = (pd.to_datetime(cur["date"].max())
-                         - timedelta(days=1)).strftime("%Y-%m-%d")
-                windows = [(start, today)]
-            else:
-                cur = pd.DataFrame()
-                ds = sorted(old_lhb[old_lhb["代码"] == code]["上榜日"].unique())
-                if not ds:
-                    failed.append(code)
-                    continue
-                wins, cs, ce = [], None, None
-                for d in ds:
-                    dt = pd.to_datetime(d)
-                    s, e = (dt - timedelta(days=PAD_DAYS)).strftime("%Y-%m-%d"), \
-                           (dt + timedelta(days=PAD_DAYS)).strftime("%Y-%m-%d")
-                    if ce and pd.to_datetime(s) <= pd.to_datetime(ce) + timedelta(days=1):
-                        ce = max(ce, e)
-                    else:
-                        if cs:
-                            wins.append((cs, ce))
-                        cs, ce = s, e
-                if cs:
-                    wins.append((cs, ce))
-                windows = wins
+                have = set(cur["date"].unique())
+
+            ds = sorted(old_lhb.loc[old_lhb["代码"] == code, "上榜日"].unique())
+            if not ds:
+                failed.append(code)
+                continue
+
+            wins, dropped = minute_windows(ds, have, today, exists=fp.exists())
+            if not wins:
+                # 近期上榜日都已覆盖。它之所以还留在 todo 里，是因为 target_end
+                # 那天它根本没上榜，不是漏数据 —— 计进 skipped，别让报告看着像失败。
+                skipped += 1
+                continue
+            if dropped:
+                log.append(f"    {code} 缺口共 {len(wins) + dropped} 段，只补最近 "
+                           f"{len(wins)} 段（其余下次再说）")
+            windows = wins
 
             # 拉取加硬超时 + 重试：baostock 挂起时 query/next 会一直不返回，
             # 一整晚就废在这一只票上（2026-12-01 实测卡了 5 分钟 CPU 零增长）。
@@ -489,14 +539,12 @@ def step_minute(codes: set[str], lhb_dates: list[str], log: list) -> set[str]:
                 if err is None:
                     break
                 # 挂住的查询可能还攥着连接，先断开重建再试
-                try:
-                    bs.logout()
-                except Exception:
-                    pass
-                try:
-                    bs.login()
-                except Exception:
-                    pass
+                # 挂住的查询可能还攥着连接，先断开重建再试。
+                # 这两个调用本身也会卡死 —— 2026-12-02 实测：超时后的 bs.logout()
+                # 在坏连接上永不返回，于是「重试」变成了「整晚不动」，连最后的
+                # 报告都打不出来。所以它们同样要套硬超时。
+                run_with_timeout(bs.logout, BS_SESSION_TIMEOUT)
+                run_with_timeout(bs.login, BS_SESSION_TIMEOUT)
                 time.sleep(1.0 * (attempt + 1))
 
             if err is not None:
@@ -527,9 +575,13 @@ def step_minute(codes: set[str], lhb_dates: list[str], log: list) -> set[str]:
             if i % 10 == 0:
                 log.append(f"    ... {i}/{len(codes)}")
     finally:
-        bs.logout()
+        # 收尾的 logout 同样会卡在坏连接上 —— 卡在这里，后面的封板特征、
+        # 最后那份报告全都不执行，人看到的只是「卡住了，没有任何输出」。
+        run_with_timeout(bs.logout, BS_SESSION_TIMEOUT)
 
-    log.append(f"  更新 {len(updated)} 只 | 失败 {len(failed)} 只")
+    log.append(f"  更新 {len(updated)} 只 | 失败 {len(failed)} 只"
+               + (f" | 无需请求 {skipped} 只（它们的上榜日都已覆盖，"
+                  f"只是 target 那天没上榜）" if skipped else ""))
     if failed:
         log.append(f"  失败清单（前 10）：{failed[:10]}")
     return updated
@@ -549,9 +601,19 @@ def step_seal(codes: set[str], lhb_dates: list[str], log: list) -> None:
 
     seal = pd.read_parquet(SEAL)
     seal["date"] = pd.to_datetime(seal["date"]).dt.strftime("%Y-%m-%d")
-    # 想要的是 (code, date) 全组合，缺哪一对补哪一对
-    want = (pd.MultiIndex.from_product([sorted(codes), lhb_dates], names=["code", "date"])
-            .to_frame(index=False))
+    # 想要的是「真实存在过的 (代码, 上榜日)」里缺的那些，不是 codes × dates 的笛卡尔积。
+    # 用全组合会造出一堆从来没上榜的配对：它们永远算不出封板特征，于是每一轮都被
+    # 当成「待算」，把这几只票反复重算一遍（27 只 × 30 天 ≈ 800 个假缺口）。
+    want = (pd.read_parquet(LHB_MB)[["代码", "上榜日"]]
+            .rename(columns={"代码": "code", "上榜日": "date"}))
+    want["code"] = want["code"].astype(str).str.zfill(6)
+    want["date"] = pd.to_datetime(want["date"]).dt.strftime("%Y-%m-%d")
+    want = want.drop_duplicates()
+    want = want[want["code"].isin(set(codes))
+                & want["date"].isin(set(lhb_dates))].reset_index(drop=True)
+    if not len(want):
+        log.append("\n[D] 封板特征：目标里没有真实上榜的配对，跳过")
+        return
     todo = want.merge(seal[["code", "date", "s_is_zt"]], on=["code", "date"], how="left")
     need = todo[todo["s_is_zt"].isna()]
     missing = need["code"].unique().tolist()

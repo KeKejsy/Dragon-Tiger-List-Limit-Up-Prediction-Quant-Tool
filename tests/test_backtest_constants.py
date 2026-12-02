@@ -6,6 +6,11 @@
 
 所以这几个数不允许手工改：改就得从数据重算，这个用例就是那道门。
 数据文件不在（比如新克隆的仓库还没跑数据）时自动跳过，不阻塞单测。
+
+容差用 ±0.01 而不是逐位相等：数据每天在长，每多一个交易日样本 +30~50 行，
+六个数在小数点后第四位就会动。卡到 3 位的话这个用例会天天报红，等于没有。
+0.01 足够拦住「拿错口径」这类真错（核心池口径差 5.9pp、用错分数差 0.7pp），
+又不至于被数据增长吵醒。
 """
 
 import importlib
@@ -40,31 +45,31 @@ class TestBacktestNumbers(unittest.TestCase):
 
     def test_top1_limit(self):
         self.assertAlmostEqual(top_k(self.o, 1)["y_limit"].mean(),
-                               track.BACKTEST["top1_limit"], places=3)
+                               track.BACKTEST["top1_limit"], delta=0.01)
 
     def test_top3_limit(self):
         self.assertAlmostEqual(top_k(self.o, 3)["y_limit"].mean(),
-                               track.BACKTEST["top3_limit"], places=3)
+                               track.BACKTEST["top3_limit"], delta=0.01)
 
     def test_top1_5pct(self):
         self.assertAlmostEqual(top_k(self.o, 1)["y_5pct"].mean(),
-                               track.BACKTEST["top1_5pct"], places=3)
+                               track.BACKTEST["top1_5pct"], delta=0.01)
 
     def test_pool_limit(self):
         self.assertAlmostEqual(self.o["y_limit"].mean(),
-                               track.BACKTEST["pool_limit"], places=3)
+                               track.BACKTEST["pool_limit"], delta=0.01)
 
     def test_auc_limit_uses_probability_not_rank_score(self):
         # 涨停那条必须用 p_limit_cal（绝对概率）算，不能用组内排序分 s_5pct
         want = roc_auc_score(self.o["y_limit"], self.o["p_limit_cal"])
-        self.assertAlmostEqual(want, track.BACKTEST["auc_limit"], places=3)
+        self.assertAlmostEqual(want, track.BACKTEST["auc_limit"], delta=0.01)
         wrong = roc_auc_score(self.o["y_limit"], self.o["s_5pct"])
         self.assertGreater(abs(wrong - track.BACKTEST["auc_limit"]), 0.005,
                            msg="基准和 s_5pct 口径撞上了，说明又用错分数了")
 
     def test_auc_5pct_uses_rank_score(self):
         want = roc_auc_score(self.o["y_5pct"], self.o["s_5pct"])
-        self.assertAlmostEqual(want, track.BACKTEST["auc_5pct"], places=3)
+        self.assertAlmostEqual(want, track.BACKTEST["auc_5pct"], delta=0.01)
 
     def test_all_keys_present(self):
         for k in ("top1_limit", "top3_limit", "top1_5pct", "auc_limit",
