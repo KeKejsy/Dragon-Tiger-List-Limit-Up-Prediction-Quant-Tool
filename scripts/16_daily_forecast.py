@@ -333,6 +333,32 @@ def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
                             core_only, backfilled, quiet)
 
 
+def mark_extreme_days(oos: pd.DataFrame) -> pd.DataFrame:
+    """给每个交易日打「极端日」标记，口径与 _finish_forecast 里的自检完全一致。
+
+    为什么要把这个标记写进 oos
+        _finish_forecast 只在「当天最新那批预测」上跑一次自检，判完就丢。
+        于是 23 的复核口径（读 oos）根本不知道哪些天是极端日，会把这些天的
+        全池票当正常样本去交易。2026-12-02 实测：11-27 / 11-30 这 6 笔「买点」
+        把复核口径的滚动 20 笔从 +3.2% / 70% 打到 −0.2% / 50%，直接触发「停用」。
+        而那些票实盘根本不会买 —— 极端日 live 只输出核心池，23 的 find_trades
+        又把 extreme==1 的行标成「极端日」跳过。
+
+    规则（与 _finish_forecast 同一条）：
+        当日候选不足 10 只，或当日预测中位数超过同年样本外中位数的 3 倍。
+        后者是「模型对这批样本严重外推」的信号 —— 2026-11-27 指数暴涨把涨幅榜
+        打空，全池只剩振幅/换手/跌幅榜，模型把「当天跌 10%」的票算成 78% 涨停。
+    """
+    d = oos.copy()
+    g = d.groupby("上榜日").agg(n_all=("p_limit", "size"),
+                                raw_med=("p_limit", "median"))
+    base = d.groupby(d["上榜日"].dt.year)["p_limit"].median()
+    thr = g.index.year.map(base) * 3
+    flag = ((g["n_all"] < 10) | (g["raw_med"] > thr)).fillna(False)
+    d["extreme"] = d["上榜日"].isin(set(g.index[flag])).astype(int)
+    return d
+
+
 def _finish_forecast(got: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
                      top: int, log: list[str], day,
                      core_only: bool, backfilled: int, quiet: bool) -> list[str]:
@@ -581,6 +607,7 @@ def main():
                  "次日中位": round(float(oos["ret_t1"].median()), 2)})
     log.append(pd.DataFrame(rows).to_string(index=False))
 
+    oos = mark_extreme_days(oos)
     oos.to_parquet(OUT, index=False)
     log.append(f"\n写入 {OUT}")
 

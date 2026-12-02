@@ -525,9 +525,16 @@ _OOS_CACHE: dict | None = None
 def oos_stop_state() -> dict | None:
     """复核口径的止损状态：用 walk_forward 的滚动样本外预测重算同一套买点。
 
-    和存档口径差两层：样本量（179 vs 55 笔）和预测版本（pred_gap 来自另一次
+    和存档口径差两层：样本量（150 vs 55 笔）和预测版本（pred_gap 来自另一次
     训练，选中的票约一半不同）。两边冲突说明结论对样本选择敏感 —— 这种时候
     取保守的那个，别把乐观的当结论。
+
+    **必须剔掉极端日**。极端日的判定在 16 的 `_finish_forecast` 里：当天全池
+    概率严重外推（2026-11-27 把「当天跌 10%」的票算成 78% 涨停），live 只输出
+    核心池，23 的 find_trades 又把 extreme==1 的行标成「极端日」跳过。复核口径
+    如果照单全收，等于凭空交易一批实盘不会买的票 —— 2026-12-02 实测：只消
+    11-27 / 11-30 这 6 笔，滚动 20 笔就从 +3.2% / 70% 变成 −0.2% / 50%，
+    直接把结论从「正常」打成「停用」。
 
     代价是每次多读约一百只票的日线，几秒钟；结果缓存在进程内，只算一次。
     """
@@ -536,13 +543,25 @@ def oos_stop_state() -> dict | None:
         return _OOS_CACHE
     if not OOS.exists():
         return None
+    cols = ["上榜日", "代码", "p_limit_cal", "pred_gap", "gap"]
     try:
-        o = pd.read_parquet(OOS, columns=["上榜日", "代码", "p_limit_cal",
-                                          "pred_gap", "gap"])
+        o = pd.read_parquet(OOS, columns=cols + ["extreme"])
     except (OSError, ValueError):
-        return None
+        # 老版本的 oos 没有 extreme 列：退回原样，但把话说明白
+        try:
+            o = pd.read_parquet(OOS, columns=cols)
+        except (OSError, ValueError):
+            return None
+        o["extreme"] = np.nan
     o["上榜日"] = pd.to_datetime(o["上榜日"]).dt.normalize()
     o["代码"] = o["代码"].astype(str).str.zfill(6)
+
+    n_extreme = 0
+    if o["extreme"].notna().any():
+        days = set(o.loc[o["extreme"] == 1, "上榜日"])
+        n_extreme = len(days)
+        o = o[o["extreme"] != 1]
+
     s = o[(o["p_limit_cal"] >= TRADE_P) & (o["pred_gap"] <= TRADE_GAP)
           & (o["gap"] <= BUY_GAP_MAX)]
     if not len(s):
@@ -578,6 +597,8 @@ def oos_stop_state() -> dict | None:
         rows.append({"上榜日": day, "状态": "已买", "收益": net})
 
     _OOS_CACHE = stop_loss_state(pd.DataFrame(rows)) if rows else None
+    if _OOS_CACHE is not None:
+        _OOS_CACHE["n_extreme_days"] = n_extreme
     return _OOS_CACHE
 
 
@@ -645,6 +666,9 @@ def render_stop_state(st: dict, md: bool = True) -> list[str]:
         # 存档在前（那是每日报告的主口径），复核在后作对照
         lines.append(f"存档：{st.get('_primary_level', st['level'])} · {_fmt_state(st)}")
         lines.append(f"复核：{peer['level']} · {_fmt_state(peer)}")
+        if peer.get("n_extreme_days"):
+            lines.append(f"　　复核已剔除 {peer['n_extreme_days']} 个极端日"
+                         "（那天全池概率严重外推，实盘只给核心池、不建仓）")
         if st.get("diverged"):
             lines.append("两个口径结论不同时取更差的一档 —— 存档样本少且含补跑，"
                          "复核预测来自另一版模型，谁都不算真正的实盘记录。")
