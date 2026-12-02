@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +41,16 @@ BUY_GAP_MAX = 3.0
 # 单笔均值 7% 时无所谓，但止损判定按「收益<=0 算连亏」、均值下限 1.5%/3%，
 # 0.3pp 足以把几笔从赚变成亏、把均值从 3.1% 压到 2.8%，直接影响要不要停手。
 COST_PCT = 0.3
+
+
+def round_cent(value: float) -> float:
+    """四舍五入到分，必须用 ROUND_HALF_UP。
+
+    内置 round() 是银行家舍入：8.345 → 8.34，而报价规则要 8.35。
+    对挂单价这种「差一分钱就是能不能成交」的数，方向不确定等于没算准。
+    和 src/labels/limit_price.py 保持同一套写法。
+    """
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def trade_return(o1: float, o2: float, cost: float = COST_PCT,
@@ -297,7 +308,7 @@ def find_trades(hist: pd.DataFrame, p_min: float | None = None,
             "名称": str(r.get("名称", "")), "P": float(r["p_limit_cal"]),
             "pred_gap": float(r["pred_gap"]), "收盘价": close,
             # 竞价挂单上限：超过这个价就不买（收盘 ×1.03，四舍五入到分）
-            "竞价上限": (round(close * (1 + BUY_GAP_MAX / 100), 2)
+            "竞价上限": (round_cent(close * (1 + BUY_GAP_MAX / 100))
                          if pd.notna(close) else np.nan),
             "状态": "待回填",
         }
@@ -411,6 +422,11 @@ def per_day(d: pd.DataFrame) -> pd.DataFrame:
             "Top1可买": int(tradable.iloc[0]) if tradable is not None else np.nan,
             "Top3涨停率": float(t3["y_limit"].mean()),
             "Top3_5pct率": float(t3["y_5pct"].mean()),
+            # 命中数与观测数单独留着，给 Wilson 区间用。
+            # 不能用「率 × 3 × 天数」反推：候选不足 3 只的日子分母是实际只数，
+            # 反推会把样本量放大成 3 倍、区间算窄（反过来写死 n_day 则算宽）。
+            "Top3命中": int(t3["y_limit"].sum()),
+            "Top3样本": int(len(t3)),
             "极端日": int(g["extreme"].iloc[0]) if "extreme" in g else 0,
         })
     return pd.DataFrame(rows).sort_values("上榜日").reset_index(drop=True)
@@ -1025,7 +1041,9 @@ def main() -> None:
     k1_5 = int(day["Top1_5pct"].sum())
     lo1, hi1 = wilson(k1, n_day)
     t3 = day["Top3涨停率"].mean()
-    t3_lo, t3_hi = wilson(int(round(day["Top3涨停率"].sum())), n_day)
+    # 分母是天数的话样本量少算 3 倍、区间偏宽（保守方向，不会误导，但没必要）。
+    # 用真实命中数 / 真实观测数：候选不足 3 只的日子也自动是 d 对的。
+    t3_lo, t3_hi = wilson(int(day["Top3命中"].sum()), int(day["Top3样本"].sum()))
 
     log.append(f"\n=== B 汇总（{n_day} 个交易日）===")
     log.append(f"  Top1 涨停率   {k1/n_day*100:5.1f}%  95%CI [{lo1*100:.1f}, {hi1*100:.1f}]"
