@@ -141,6 +141,62 @@ def trade_needs(all_days: list[str], lookback: int = 130) -> tuple[set[str], lis
     return codes, sorted(set(days))
 
 
+LHB_KEY = ["代码", "上榜日", "上榜原因"]
+# 东财的行号，每次拉取都从 1 重新编，没有语义。重拉时不能拿它覆盖旧值，
+# 否则同一行只是被重拉一次，编号就变了 —— 实测会让 215 行的 序号 无意义地变动。
+LHB_ID_COLS = ["序号"]
+
+
+def merge_lhb(old: pd.DataFrame, new: pd.DataFrame,
+              key: list[str] | None = None) -> pd.DataFrame:
+    """合并「已有主表」与「本次拉回的行」：新值优先，旧值兜底。
+
+    为什么不能只用 `drop_duplicates(keep="first")`
+        concat 是 old 在前、new 在后，keep="first" 就永远留 old。而 old 里
+        「上榜后1日/2日/5日/10日」正是 NaN —— 当天拉数据时 T+1 还没发生。
+        东财第二天把值补上了，重拉回来又被丢掉，于是**每天新增的那一天永久是 NaN**，
+        直到有人全量重拉。实测：11-26 及以前 100% 有值，11-27 / 11-30 / 12-01 全 0%。
+
+    为什么也不能 `keep="last"`
+        方向反过来。新行里「上榜后10日」还没发生（NaN），会盖掉旧行已有的值。
+        「新行更全」和「旧行更全」同时成立，取决于哪一列 —— 只能逐列取非空。
+
+    所以按 key 对齐后 combine_first：新行的非空值优先，空的地方退回旧行。
+    old 独有的 key 原样保留（历史行不会被删），列顺序也保持 old 的顺序。
+    `序号` 例外，永远以旧值为准（见 LHB_ID_COLS）。
+
+    **行序必须还原成 old 的顺序**，这不是洁癖：
+        `_collapse_duplicates` 用 `drop_duplicates([代码, 上榜日])`，同股同日多个上榜原因时
+        留下**行序第一条**。combine_first 会把索引按字典序重排，等于换了留下的那一条，
+        净买额、序号、上榜原因跟着换 —— 实测 1,339 个交易日的 f_mkt_net_sum 全部漂移，
+        整个特征表与模型训练时不再可比。所以最后按 old 的 key 顺序 reindex 回来。
+    """
+    key = list(LHB_KEY if key is None else key)
+    if not len(new):
+        return old
+    if not len(old):
+        return new.sort_values("上榜日", kind="mergesort").reset_index(drop=True)
+    # combine_first 要求索引唯一，重复键会直接抛 "cannot reindex from duplicate labels"
+    o = old.drop_duplicates(subset=key, keep="first").set_index(key)
+    n = new.drop_duplicates(subset=key, keep="last").set_index(key)
+    out = n.combine_first(o)
+
+    for c in LHB_ID_COLS:
+        if c in o.columns and c in out.columns:
+            out[c] = o[c].reindex(out.index).fillna(out[c])
+
+    # 顺序：old 原序在前，new 独有的行追加在末尾 —— 与 concat([old, new]) 的顺序一致
+    seen = set(o.index)
+    order = list(o.index) + [ix for ix in n.index if ix not in seen]
+    out = out.reindex(order).reset_index()
+
+    if "上榜日" in out.columns:
+        out = out.sort_values("上榜日", kind="mergesort").reset_index(drop=True)
+    # 保持原文件列顺序，新出现的列追加在末尾，避免 parquet 布局天天变
+    cols = list(old.columns) + [c for c in out.columns if c not in old.columns]
+    return out[[c for c in cols if c in out.columns]]
+
+
 def step_lhb(days: int, backfill: int, log: list) -> tuple[set[str], list[str]]:
     """返回 (最近 backfill 个交易日的上榜股票, 这些日期)。
 
@@ -187,23 +243,25 @@ def step_lhb(days: int, backfill: int, log: list) -> tuple[set[str], list[str]]:
     else:
         # 列对齐：主表可能有 new 没有的列，反之亦然
         before_n = len(old)
-        merged = pd.concat([old, new], ignore_index=True, sort=False)
-        key = ["代码", "上榜日", "上榜原因"]
-        merged = merged.drop_duplicates(subset=key, keep="first")
-        merged = merged.sort_values("上榜日", kind="mergesort").reset_index(drop=True)
+        merged = merge_lhb(old, new)
         added = len(merged) - before_n
         merged.to_parquet(LHB_MB, index=False)
 
-        # 2026 年的年度文件也同步一份，避免 01 脚本重跑时把新版覆盖回旧版
-        y2026 = LHB_DIR / "lhb_2026.parquet"
-        if y2026.exists() and new["上榜日"].dt.year.eq(2026).any():
-            y = pd.read_parquet(y2026)
+        # 年度文件也同步一份，避免 01 脚本重跑时把新版覆盖回旧版。
+        # 年份不写死（原来固定 lhb_2026.parquet，2027 年就静默不同步），
+        # 且**按年份过滤后只合并本年份的行** —— 原来直接 concat 整个 new，
+        # 跨年那几天（比如 12-30 拉 6 天自然日跨到 1 月）会把别的年份的行写进年度文件。
+        for yr in sorted(new["上榜日"].dt.year.unique()):
+            yfp = LHB_DIR / f"lhb_{yr}.parquet"
+            ny = new[new["上榜日"].dt.year == yr]
+            if not yfp.exists() or not len(ny):
+                continue
+            y = pd.read_parquet(yfp)
             y["代码"] = y["代码"].astype(str).str.zfill(6)
             y["上榜日"] = pd.to_datetime(y["上榜日"])
-            y2 = pd.concat([y, new], ignore_index=True, sort=False)
-            y2 = y2.drop_duplicates(subset=key, keep="first").sort_values("上榜日")
-            y2.to_parquet(y2026, index=False)
-            log.append(f"  lhb_2026.parquet 同步：{len(y):,} → {len(y2):,}")
+            y2 = merge_lhb(y, ny)
+            y2.to_parquet(yfp, index=False)
+            log.append(f"  lhb_{yr}.parquet 同步：{len(y):,} → {len(y2):,}")
 
         log.append(f"  实际新增 {added} 条（拉回 {len(new)} 条，"
                    f"与主表重复 {len(new) - added} 条）")

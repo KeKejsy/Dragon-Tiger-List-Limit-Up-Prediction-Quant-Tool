@@ -147,5 +147,40 @@ class TestCombineStates(unittest.TestCase):
         self.assertIn("取更差的一档", text)
 
 
+class TestTradeReturn(unittest.TestCase):
+    """买点收益必须扣成本：止损判定是拿它比阈值的。"""
+
+    def test_zero_cost_equals_gross(self):
+        net, gross = track.trade_return(10.0, 11.0, cost=0)
+        self.assertAlmostEqual(net, gross)
+        self.assertAlmostEqual(gross, 10.0)
+
+    def test_net_is_below_gross_by_about_cost(self):
+        # 小额收益时差额≈成本本身（1% 涨幅：0.303pp）
+        net, gross = track.trade_return(10.0, 10.1)
+        self.assertLess(net, gross)
+        self.assertAlmostEqual(gross - net, 0.303, places=2)
+        # 大额收益时差额略大于成本（10% 涨幅：0.33pp = 0.3 + 0.3×10%）
+        net2, gross2 = track.trade_return(10.0, 11.0)
+        self.assertAlmostEqual(gross2 - net2, 0.33, places=2)
+
+    def test_cost_is_multiplicative_not_subtractive(self):
+        # (1+r)*(1-c) 而不是 r-c：大涨幅时两者差得出来
+        net, gross = track.trade_return(10.0, 13.0, cost=1.0)
+        expect = ((13.0 / 10.0) * 0.99 - 1) * 100
+        self.assertAlmostEqual(net, expect, places=9)
+        self.assertNotAlmostEqual(net, gross - 1.0, places=3)
+
+    def test_loss_gets_slightly_worse(self):
+        net, gross = track.trade_return(10.0, 9.0)
+        self.assertAlmostEqual(gross, -10.0)
+        self.assertLess(net, gross)      # 亏钱时成本再压一层
+
+    def test_default_cost_constant(self):
+        self.assertAlmostEqual(track.COST_PCT, 0.3)
+        self.assertAlmostEqual(track.trade_return(10.0, 11.0)[0],
+                               track.trade_return(10.0, 11.0, cost=track.COST_PCT)[0])
+
+
 if __name__ == "__main__":
     unittest.main()
