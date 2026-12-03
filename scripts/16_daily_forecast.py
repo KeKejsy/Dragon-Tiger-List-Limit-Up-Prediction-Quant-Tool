@@ -333,28 +333,79 @@ def forecast_latest(oos: pd.DataFrame, deploy: dict, feats: list[str],
                             core_only, backfilled, quiet)
 
 
+# 极端日判据：真正未涨停的非核心池票中位分数 vs 严格历史滚动中位
+EXTREME_MULT = 3.0
+EXTREME_MIN_NONCORE = 10       # 未涨停非核心池少于这么多只时中位不稳，不据此判
+EXTREME_LOOKBACK_DAYS = 250    # 滚动历史窗口（交易日），严格只用 < day 的历史数据
+
+
+def _unsealed_noncore_mask(df: pd.DataFrame) -> pd.Series:
+    """真正未封板的非核心池样本：既不在涨幅偏离核心池，当日收盘也未涨停。
+
+    大盘暴涨（>3%）日，个股 +10% 涨停相对指数偏离不足 7%，若因换手/振幅上榜
+    会落入 in_core_pool==0（如 2024-10-25 实际次日涨停率 80%）。把这类真涨停股
+    当成「非核心弱票外推」去拦，会导致极端日判据在牛市大涨日方向反相。
+    """
+    mask = df["in_core_pool"] == 0
+    if "p_is_zt" in df.columns:
+        mask = mask & (df["p_is_zt"].fillna(0) == 0)
+    return mask
+
+
+def noncore_base_median(oos: pd.DataFrame) -> pd.Series:
+    """按年统计「未涨停非核心池」票的样本外 p_limit 中位（供年度分布核查）。"""
+    nc = oos[_unsealed_noncore_mask(oos)]
+    if not len(nc):
+        return pd.Series(dtype=float)
+    return nc.groupby(nc["上榜日"].dt.year)["p_limit"].median()
+
+
+def extreme_reference(oos: pd.DataFrame, day) -> float:
+    """预测日对应的严格历史基准中位：只取 < day 最近 250 个交易日的未涨停非核心池样本。
+
+    消除按自然年全量聚合带来的年内前视偏差（年初预测绝不偷看年末分数分布），
+    同时跨年平滑衔接。
+    """
+    ts = pd.Timestamp(day)
+    nc = oos[(oos["上榜日"] < ts) & _unsealed_noncore_mask(oos)]
+    if not len(nc):
+        return float("nan")
+    recent_days = np.sort(nc["上榜日"].unique())[-EXTREME_LOOKBACK_DAYS:]
+    sub = nc[nc["上榜日"].isin(recent_days)]
+    return float(sub["p_limit"].median()) if len(sub) else float("nan")
+
+
 def mark_extreme_days(oos: pd.DataFrame) -> pd.DataFrame:
     """给每个交易日打「极端日」标记，口径与 _finish_forecast 里的自检完全一致。
 
-    为什么要把这个标记写进 oos
-        _finish_forecast 只在「当天最新那批预测」上跑一次自检，判完就丢。
-        于是 23 的复核口径（读 oos）根本不知道哪些天是极端日，会把这些天的
-        全池票当正常样本去交易。2026-12-02 实测：11-27 / 11-30 这 6 笔「买点」
-        把复核口径的滚动 20 笔从 +3.2% / 70% 打到 −0.2% / 50%，直接触发「停用」。
-        而那些票实盘根本不会买 —— 极端日 live 只输出核心池，23 的 find_trades
-        又把 extreme==1 的行标成「极端日」跳过。
-
-    规则（与 _finish_forecast 同一条）：
-        当日候选不足 10 只，或当日预测中位数超过同年样本外中位数的 3 倍。
-        后者是「模型对这批样本严重外推」的信号 —— 2026-11-27 指数暴涨把涨幅榜
-        打空，全池只剩振幅/换手/跌幅榜，模型把「当天跌 10%」的票算成 78% 涨停。
+    规则（严格因果，无年内前视）：
+        当日总候选不足 10 只，或**未涨停非核心池**那批票的预测中位超过 `< 当日`
+        最近 250 个交易日同类样本历史中位的 3 倍。
     """
     d = oos.copy()
-    g = d.groupby("上榜日").agg(n_all=("p_limit", "size"),
-                                raw_med=("p_limit", "median"))
-    base = d.groupby(d["上榜日"].dt.year)["p_limit"].median()
-    thr = g.index.year.map(base) * 3
-    flag = ((g["n_all"] < 10) | (g["raw_med"] > thr)).fillna(False)
+    if not len(d):
+        d["extreme"] = pd.Series(dtype=int)
+        return d
+    nc = d[_unsealed_noncore_mask(d)]
+    g = d.groupby("上榜日").size().rename("n_all").to_frame().sort_index()
+    g = g.join(nc.groupby("上榜日")["p_limit"].agg(n_nc="size", nc_med="median"))
+    g["n_nc"] = g["n_nc"].fillna(0)
+
+    nc_by_day = {dt: grp["p_limit"].to_numpy(dtype=float) for dt, grp in nc.groupby("上榜日")}
+    nc_days = sorted(nc_by_day)
+    refs = []
+    for day in g.index:
+        idx = int(np.searchsorted(nc_days, day, side="left"))
+        if idx == 0:
+            refs.append(np.nan)
+        else:
+            win_days = nc_days[max(0, idx - EXTREME_LOOKBACK_DAYS):idx]
+            arr = np.concatenate([nc_by_day[x] for x in win_days])
+            refs.append(float(np.nanmedian(arr)) if len(arr) else np.nan)
+    thr = pd.Series(refs, index=g.index) * EXTREME_MULT
+    thin = g["n_all"] < 10
+    hot = (g["n_nc"] >= EXTREME_MIN_NONCORE) & thr.notna() & (g["nc_med"] > thr)
+    flag = (thin | hot).fillna(False)
     d["extreme"] = d["上榜日"].isin(set(g.index[flag])).astype(int)
     return d
 
@@ -366,30 +417,32 @@ def _finish_forecast(got: pd.DataFrame, oos: pd.DataFrame, deploy: dict,
     保证两条路径的概率口径完全一致。"""
 
     # ---- 极端日自检 ----
-    # 2026-11-27 的教训：指数暴涨让龙虎榜「涨幅偏离7%」清零（涨停 10% 减上证 3.73%
-    # 只剩 6.27%，不足门槛），核心池只剩 4 只，其余 25 只是振幅/换手/跌幅榜。
-    # 模型对这批样本严重外推：预测中位 41.8%（样本外中位 8.7%），把「当天跌 10%」
-    # 的票算成 78% 涨停概率。宁可只给 4 只，也不给 29 只错的。
     extreme = False
     if "in_core_pool" in got.columns:
-        recent_year = oos["上榜日"].dt.year.max()
-        base_med = float(oos[oos["上榜日"].dt.year == recent_year]["p_limit"].median())
-        raw_med = float(got["p_limit"].median())
-        n_all, n_core = len(got), int((got["in_core_pool"] == 1).sum())
+        n_all = len(got)
+        keep_mask = (got["in_core_pool"] == 1) | (
+            got["p_is_zt"].fillna(0) == 1 if "p_is_zt" in got.columns else False
+        )
+        n_core = int(keep_mask.sum())
+        nc = got[_unsealed_noncore_mask(got)]
         why = []
         if n_all < 10:
             why.append(f"候选仅 {n_all} 只（平时日均 30+）")
-        if base_med > 0 and raw_med > 3 * base_med:
-            why.append(f"预测中位 {raw_med * 100:.1f}% 是样本外中位 "
-                       f"{base_med * 100:.1f}% 的 {raw_med / base_med:.1f} 倍")
+        if len(nc) >= EXTREME_MIN_NONCORE:
+            base_med = extreme_reference(oos, day)
+            nc_med = float(nc["p_limit"].median())
+            if base_med == base_med and base_med > 0 and nc_med > EXTREME_MULT * base_med:
+                why.append(f"未涨停非核心池 {len(nc)} 只的预测中位 {nc_med * 100:.1f}%，"
+                           f"是这类票历史滚动中位 {base_med * 100:.1f}% 的 "
+                           f"{nc_med / base_med:.1f} 倍")
         if why:
             log.append("\n[!] 极端日自检触发：" + "；".join(why))
             if 0 < n_core < n_all:
-                log.append(f"    已自动回退到核心池：{n_all} 只 -> {n_core} 只"
+                log.append(f"    已自动回退到核心池/当日涨停股：{n_all} 只 -> {n_core} 只"
                            "（全池输出在这天不可信）")
                 log.append("    注：下面的概率仍由全池模型给出，绝对值可能偏高几个点；"
                            "要精确值请用 --core-only 重跑（核心池模型）")
-                got = got[got["in_core_pool"] == 1].copy()
+                got = got[keep_mask].copy()
                 extreme = True
             elif n_core == 0:
                 log.append("    当天核心池为空，无法回退 —— 下面的数字不可用于决策")

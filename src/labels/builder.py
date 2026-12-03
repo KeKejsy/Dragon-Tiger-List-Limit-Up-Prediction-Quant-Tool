@@ -81,12 +81,22 @@ def build_labels(
     df["lp_next"] = ratios
 
     # 基础校验
+    # 注：东财/新浪日线的 preclose 恒等于未复权昨收，当 T+1 发生送转除权时，
+    # |open/preclose - 1| 或 |close/preclose - 1| 会超过 12%（主板正常涨跌停 ±10%，
+    # 低价股最小变动单位取整极限 11.11%）。若数据源给了真实除权 preclose（比值在 ±12% 内）
+    # 则照常计算；若未除权导致 >12% 跳变，真实涨停价与跳空均不可知，置为无效防 -30% 假暴跌污染训练。
     gap_days = (df["next_date"] - df["date"]).dt.days
+    with np.errstate(invalid="ignore", divide="ignore"):
+        unadj_exdiv = (
+            ((n_open / n_pre - 1).abs() > 0.12)
+            | ((n_close / n_pre - 1).abs() > 0.12)
+        ).fillna(False)
     valid = (
         df["next_date"].notna()
         & df["lp_next"].notna()
         & (gap_days <= cfg.max_gap_days)
         & n_close.notna()
+        & (~unadj_exdiv)
     )
 
     with np.errstate(invalid="ignore"):

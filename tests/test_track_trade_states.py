@@ -40,9 +40,10 @@ def write_daily(root: Path, code: str, dates, open_=10.0, close=None, preclose=N
     df.to_parquet(root / f"{code}.parquet", index=False)
 
 
-def hist_row(code="000001", p=0.80, gap=-1.0):
+def hist_row(code="000001", p=0.80, gap=-1.0, core=0):
+    # core 默认 0（非核心池）：极端日要在非核心池上才拦
     return {"上榜日": DAY, "代码": code, "名称": "测试股", "收盘价": 10.0,
-            "p_limit_cal": p, "pred_gap": gap}
+            "p_limit_cal": p, "pred_gap": gap, "in_core_pool": core}
 
 
 class Base(unittest.TestCase):
@@ -138,9 +139,31 @@ class TestNormalPath(Base):
         self.assertEqual(r["状态"], "已买")
         self.assertAlmostEqual(r["毛收益"], 10.0, places=4)
 
+    def test_unadjusted_ex_right_day_not_counted_as_crash(self):
+        # 真实日线 preclose 未除权（仍为 10.5），T+2 开盘 5.5（-47.6%），不能记成已买暴亏触发停用
+        df = pd.DataFrame({
+            "date": [pd.Timestamp(d) for d in ("2026-11-25", "2026-11-26", "2026-11-27")],
+            "open": [10.0, 10.0, 5.5],
+            "close": [10.0, 10.5, 5.5],
+            "preclose": [10.0, 10.0, 10.5],
+        })
+        df.to_parquet(self.dir / "000001.parquet", index=False)
+        r = track.find_trades(pd.DataFrame([hist_row()])).iloc[0]
+        self.assertEqual(r["状态"], "除权缺因子")
+        self.assertTrue(pd.isna(r.get("收益")))
+
 
 class TestExtremeDay(Base):
-    """极端日的概率是全池外推出来的，系统性偏高，不能当买点。"""
+    """极端日的非核心池票概率是全池外推出来的，系统性偏高，不能当买点。
+
+    但核心池的票照常买：16 那天判外推后会回退到核心池，实盘拿到的就是那批。
+    """
+
+    def test_extreme_day_core_pool_is_still_bought(self):
+        write_daily(self.dir, "000001", ["2026-11-25", "2026-11-26", "2026-11-27"])
+        row = dict(hist_row(core=1), extreme=1)
+        out = track.find_trades(pd.DataFrame([row]))
+        self.assertEqual(out.iloc[0]["状态"], "已买")
 
     def test_extreme_row_is_marked_not_bought(self):
         write_daily(self.dir, "000001", ["2026-11-25", "2026-11-26", "2026-11-27"])

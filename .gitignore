@@ -5,6 +5,8 @@
 data/raw/
 data/interim/
 data/processed/
+data/retrain_runs/
+data/snapshot*/
 *.parquet
 
 # 但元数据要入库：制度事件表、交易日历、抓取清单

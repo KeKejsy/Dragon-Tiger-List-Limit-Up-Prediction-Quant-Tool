@@ -79,22 +79,33 @@ def _collapse_duplicates(df: pd.DataFrame) -> pd.DataFrame:
     合并原因、取各标记的并集仍然是对的：直接丢行会凭空损失 14.6% 的样本
     （72,373 个 (代码, 日期) 里 10,559 组是多行，共 22,441 行）。
 
-    **但「这些行的资金字段完全相同」这句话是错的，2026-12-02 实测订正：**
+    **资金字段组内不一致，2026-12-02 实测：**
         10,559 个重复组里，6,038 组（57%）的 `龙虎榜净买额` 并不相同，
         买入额 / 卖出额同理；只有收盘价、换手率组内一致。
-        也就是说下面的 `drop_duplicates` 必然丢掉一部分资金信息，
-        而留下哪一条**取决于行序**（东财接口返回顺序）。
+        所以必须丢一部分，问题是留哪一条。
 
-    这是已知的方法论缺陷，暂不修：改它会让所有历史特征值一起变，等于重训。
-    但要知道它的存在——行序一变，`f_mkt_net_sum` / `f_net_buy_z` 会整列漂移。
-    2026-12-02 修 P0-3 时踩过：`combine_first` 按字典序重排了索引，1,339 个
-    交易日的市场净买额全部变了。现在 21 的合并会显式还原行序，
-    tests/test_lhb_merge.py 有用例守着。详见 _tmp/Gemini修改意见.md 的 P2-21。
+    **2026-12-03（P2-21）改成确定性选择**：
+        旧写法 `drop_duplicates([代码, 日期])` 留组内行序第一条，而东财接口
+        返回顺序不稳定 —— 同一份数据换个顺序重跑，`f_mkt_net_sum` 就整列漂移
+        （P0-3 踩过，1,339 个交易日）。
+
+        现在先按池子优先级排序（single > three_day > other），再取第一条：
+        单日涨幅榜的资金最干净，三日榜次之，换手/振幅/跌幅榜最后。选择与输入
+        行序无关，同一份数据怎么打乱都得到同一个结果。
+
+        去重后按原始行序排回来，保证输出的行顺序与以前一致（首次出现顺序），
+        下游 merge 不受影响。
+
+    仍然不完美：组内资金取哪条本身没有"正确答案"，交易所只报一条合并值。
+    但至少现在它是可复现的，不再是"看接口心情"。
     """
+    _ORDER = {POOL_SINGLE: 0, POOL_THREE_DAY: 1, POOL_OTHER: 2}
     d = df.copy()
     d["_p"] = d[CN_REASON].map(classify_pool)
     d["_is_single"] = (d["_p"] == POOL_SINGLE).astype(int)
     d["_is_3day"] = (d["_p"] == POOL_THREE_DAY).astype(int)
+    d["_ord"] = d["_p"].map(_ORDER).fillna(9)
+    d["_seq"] = np.arange(len(d))
 
     flags = (
         d.groupby([CN_CODE, CN_DATE], as_index=False)
@@ -105,8 +116,10 @@ def _collapse_duplicates(df: pd.DataFrame) -> pd.DataFrame:
             reason_all=(CN_REASON, lambda s: " | ".join(sorted(set(map(str, s))))),
         )
     )
-    base = d.drop_duplicates([CN_CODE, CN_DATE]).drop(
-        columns=["_p", "_is_single", "_is_3day"])
+    base = (d.sort_values([CN_CODE, CN_DATE, "_ord", "_seq"], kind="stable")
+             .drop_duplicates([CN_CODE, CN_DATE])
+             .sort_values("_seq", kind="stable")
+             .drop(columns=["_p", "_is_single", "_is_3day", "_ord", "_seq"]))
     out = base.merge(flags, on=[CN_CODE, CN_DATE], how="left")
 
     # 池子优先级：单日榜 > 三日榜 > 其他（同时命中时按单日榜算，它是更干净的资金信号）

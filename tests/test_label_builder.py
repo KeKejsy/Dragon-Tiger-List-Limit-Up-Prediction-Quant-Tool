@@ -84,6 +84,17 @@ class TestExRight(unittest.TestCase):
         self.assertAlmostEqual(r["lp_next"], 11.00, places=2, msg="必须用 T+1 的 preclose")
         self.assertEqual(r["y_limit"], 1.0)
 
+    def test_unadjusted_preclose_on_ex_right_marked_invalid(self):
+        """真实数据源 preclose 恒等于昨收（20.00），10送10 当天开收 ~10.50，假跳空 -47.5%，应判无效"""
+        d = make([
+            ("2024-06-03", 20.00, 20.10, 19.90, 20.00, 19.80),
+            ("2024-06-04", 10.50, 11.00, 10.40, 11.00, 20.00),
+        ])
+        r = build_labels(d, "600000").iloc[0]
+        self.assertEqual(r["valid"], 0)
+        self.assertTrue(pd.isna(r["gap"]))
+        self.assertTrue(pd.isna(r["y_limit"]))
+
 
 class TestInvalidCases(unittest.TestCase):
     def test_suspension_long_gap(self):

@@ -567,7 +567,12 @@ def step_minute(codes: set[str], lhb_dates: list[str], log: list) -> set[str]:
             for c in ("open", "high", "low", "close", "volume", "amount"):
                 add[c] = pd.to_numeric(add[c], errors="coerce")
             add["date"] = pd.to_datetime(add["date"]).dt.strftime("%Y-%m-%d")
+            add["code"] = bcode
             out = pd.concat([cur, add], ignore_index=True) if len(cur) else add
+            if "code" in out.columns:
+                out["code"] = out["code"].fillna(bcode)
+            else:
+                out["code"] = bcode
             out = out.drop_duplicates(subset=["date", "time"], keep="last")
             out = out.sort_values(["date", "time"]).reset_index(drop=True)
             out.to_parquet(fp, index=False)

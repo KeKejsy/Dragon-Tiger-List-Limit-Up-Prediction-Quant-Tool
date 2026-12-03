@@ -131,6 +131,21 @@ class TestNoLookahead(unittest.TestCase):
         row_trunc = trunc.iloc[-1][PRICE_FEATURES]
         pd.testing.assert_series_equal(row_full, row_trunc, check_names=False)
 
+    def test_truncation_identical_across_future_exdiv(self):
+        """未来发生 10送10 除权时，因果复权不得改变历史任何一行的特征值，且除权当日不产生 -50% 假跳空。"""
+        rows = flat(15, price=20.0) + [
+            (20.20, 20.50, 19.80, 20.10, 20.00, 150),
+            (10.05, 10.30, 9.95, 10.10, 20.10, 300),   # 未调整 preclose 的 10送10 除权日
+        ]
+        df = _daily(rows)
+        full = build_price_features(df, "600001")
+        trunc = build_price_features(df.iloc[:-1], "600001")
+        pd.testing.assert_series_equal(
+            full.iloc[-2][PRICE_FEATURES], trunc.iloc[-1][PRICE_FEATURES], check_names=False
+        )
+        self.assertAlmostEqual(full.iloc[-1]["p_gap_open"], 0.0, places=6)
+        self.assertGreater(full.iloc[-1]["p_dist_to_limit"], -0.15)
+
     def test_rejects_non_main_board(self):
         with self.assertRaises(ValueError):
             build_price_features(_daily(flat(3)), "300001")

@@ -68,6 +68,10 @@ def trade_return(o1: float, o2: float, cost: float = COST_PCT,
     口径写错一次就要重算所有历史。
     """
     if c1 is not None and pc2 is not None and pc2 > 0:
+        # 东财/新浪日线的 preclose 恒等于未复权昨收，若 T+2 发生大比例送转除权且数据源未调整 preclose，
+        # |o2 / pc2 - 1| 会超过 12%（主板涨跌停 ±10%），此时无法在缺复权因子时算准真实收益，返回 NaN。
+        if abs(o2 / pc2 - 1) > 0.12:
+            return np.nan, np.nan
         ratio = (c1 / o1) * (o2 / pc2)
     else:
         ratio = o2 / o1
@@ -99,8 +103,8 @@ ACTUAL_OPEN_FROM = pd.Timestamp("2026-12-01")
 # 这组数会随数据增长漂：每多一个交易日，样本 +30~50 行，六个数在小数点后第四位动。
 # 所以 test_backtest_constants 用的是 ±0.01 的容差，不是逐位相等 —— 它要拦的是
 # 「拿错口径/手写死数字」，不是拦数据变多。真漂到超过 1pp，说明该重新核一遍了。
-BACKTEST = {"top1_limit": 0.6568, "top3_limit": 0.5625, "top1_5pct": 0.7108,
-            "auc_limit": 0.8039, "auc_5pct": 0.7302, "pool_limit": 0.1656}
+BACKTEST = {"top1_limit": 0.5985, "top3_limit": 0.5113, "top1_5pct": 0.6536,
+            "auc_limit": 0.7722, "auc_5pct": 0.7056, "pool_limit": 0.1657}
 
 
 GAP_BINS = [(-np.inf, -3.0, "≤-3%"), (-3.0, -1.0, "-3~-1%"),
@@ -316,11 +320,9 @@ def find_trades(hist: pd.DataFrame, p_min: float | None = None,
                          if pd.notna(close) else np.nan),
             "状态": "待回填",
         }
-        # 极端日不进买点。16 那天已经判定「全池外推不可信」并回退到核心池，
-        # 但概率本身仍是全池模型给的、系统性偏高几个点 —— 一只被抬到 60% 以上的票
-        # 会直接混进买点清单。目前 0/69 笔是巧合（极端日候选只剩 4 只、P 都不到 60%），
-        # 不是结构性保证。
-        if "extreme" in r.index and r.get("extreme") == 1:
+        # 极端日只剔「真正未涨停的非核心池」票。核心池或当日真涨停（p_is_zt==1）的票照常保留。
+        if ("extreme" in r.index and r.get("extreme") == 1
+                and r.get("in_core_pool", 1) != 1 and r.get("p_is_zt", 0) != 1):
             rec["状态"] = "极端日"
             rows.append(rec)
             continue
@@ -348,7 +350,9 @@ def find_trades(hist: pd.DataFrame, p_min: float | None = None,
         pc1 = float(k.loc[t1, "preclose"])
         rec["gap"] = (o1 / pc1 - 1) * 100
         rec["T1开"] = o1
-        if rec["gap"] > BUY_GAP_MAX:
+        if abs(rec["gap"]) > 12.0:
+            rec["状态"] = "除权缺因子"
+        elif rec["gap"] > BUY_GAP_MAX:
             rec["状态"] = "不买"
         elif t2 is None or t2 not in k.index:
             # T+2 已经过去却查不到 K 线 → 是日线没更新（raw/daily 按需更新，
@@ -360,9 +364,13 @@ def find_trades(hist: pd.DataFrame, p_min: float | None = None,
             rec["T2开"] = o2
             # 毛收益留着做对照；收益扣双边成本，止损判定用净的。
             # 传 T1收盘 / T2前收 是为了除权日能拆两段，不是多此一举。
-            rec["收益"], rec["毛收益"] = trade_return(
+            net, gross = trade_return(
                 o1, o2, c1=float(k.loc[t1, "close"]), pc2=float(k.loc[t2, "preclose"]))
-            rec["状态"] = "已买"
+            if np.isnan(net):
+                rec["状态"] = "除权缺因子"
+            else:
+                rec["收益"], rec["毛收益"] = net, gross
+                rec["状态"] = "已买"
         rows.append(rec)
     return pd.DataFrame(rows).sort_values("上榜日").reset_index(drop=True)
 
@@ -390,8 +398,13 @@ def load(exclude_extreme: bool) -> tuple[pd.DataFrame, list[str]]:
 
     if exclude_extreme and "extreme" in m.columns:
         n0 = m["上榜日"].nunique()
-        m = m[m["extreme"].fillna(0) == 0]
-        log.append(f"已剔除极端日：{n0} → {m['上榜日'].nunique()} 个交易日\n")
+        # 只剔真正未涨停的非核心池行：核心池或当日真涨停股照常保留
+        core = (
+            (m["in_core_pool"] == 1 if "in_core_pool" in m.columns else True)
+            | (m["p_is_zt"].fillna(0) == 1 if "p_is_zt" in m.columns else False)
+        )
+        m = m[~((m["extreme"].fillna(0) == 1) & (~core))]
+        log.append(f"已剔除极端日的未涨停非核心池票：{n0} → {m['上榜日'].nunique()} 个交易日\n")
 
     log.append(f"存档 {len(hist):,} 行 / {hist['上榜日'].nunique()} 个交易日")
     done = m[m["y_limit"].notna()]
@@ -545,22 +558,22 @@ def oos_stop_state() -> dict | None:
         return None
     cols = ["上榜日", "代码", "p_limit_cal", "pred_gap", "gap"]
     try:
-        o = pd.read_parquet(OOS, columns=cols + ["extreme"])
+        o = pd.read_parquet(OOS)
     except (OSError, ValueError):
-        # 老版本的 oos 没有 extreme 列：退回原样，但把话说明白
-        try:
-            o = pd.read_parquet(OOS, columns=cols)
-        except (OSError, ValueError):
-            return None
-        o["extreme"] = np.nan
+        return None
+    for c, fill in (("extreme", np.nan), ("in_core_pool", 1), ("p_is_zt", 0)):
+        if c not in o.columns:
+            o[c] = fill
+    o = o[cols + ["extreme", "in_core_pool", "p_is_zt"]]
     o["上榜日"] = pd.to_datetime(o["上榜日"]).dt.normalize()
     o["代码"] = o["代码"].astype(str).str.zfill(6)
 
     n_extreme = 0
     if o["extreme"].notna().any():
-        days = set(o.loc[o["extreme"] == 1, "上榜日"])
-        n_extreme = len(days)
-        o = o[o["extreme"] != 1]
+        # 只剔真正未涨停的非核心池：核心池与当日涨停股照常保留
+        hit = (o["extreme"] == 1) & (o["in_core_pool"] != 1) & (o["p_is_zt"].fillna(0) != 1)
+        n_extreme = int(o.loc[hit, "上榜日"].nunique())
+        o = o[~hit]
 
     s = o[(o["p_limit_cal"] >= TRADE_P) & (o["pred_gap"] <= TRADE_GAP)
           & (o["gap"] <= BUY_GAP_MAX)]
@@ -592,8 +605,13 @@ def oos_stop_state() -> dict | None:
         if o1 <= 0:
             continue
         # 与 find_trades 同一套除权衔接口径，否则两个口径会算成两套收益
+        pc1 = float(k.loc[i + 1, "preclose"])
+        if pc1 > 0 and abs(o1 / pc1 - 1) > 0.12:
+            continue
         net, _ = trade_return(o1, o2, c1=float(k.loc[i + 1, "close"]),
                               pc2=float(k.loc[i + 2, "preclose"]))
+        if np.isnan(net):
+            continue
         rows.append({"上榜日": day, "状态": "已买", "收益": net})
 
     _OOS_CACHE = stop_loss_state(pd.DataFrame(rows)) if rows else None
@@ -667,8 +685,8 @@ def render_stop_state(st: dict, md: bool = True) -> list[str]:
         lines.append(f"存档：{st.get('_primary_level', st['level'])} · {_fmt_state(st)}")
         lines.append(f"复核：{peer['level']} · {_fmt_state(peer)}")
         if peer.get("n_extreme_days"):
-            lines.append(f"　　复核已剔除 {peer['n_extreme_days']} 个极端日"
-                         "（那天全池概率严重外推，实盘只给核心池、不建仓）")
+            lines.append(f"　　复核已剔除 {peer['n_extreme_days']} 个极端日的非核心池票"
+                         "（那些天实盘只给核心池，非核心池不建仓）")
         if st.get("diverged"):
             lines.append("两个口径结论不同时取更差的一档 —— 存档样本少且含补跑，"
                          "复核预测来自另一版模型，谁都不算真正的实盘记录。")
@@ -786,6 +804,8 @@ def render_trade_block(tr: pd.DataFrame) -> list[str]:
             res = "停牌，买不到"
         elif st == "缺数据":
             res = "日线未更新，算不出"
+        elif st == "除权缺因子":
+            res = "除权未调整前收，不计"
         elif st == "极端日":
             res = "极端日，全池外推不买"
         else:
@@ -857,7 +877,7 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
                  f"｜回测 {BACKTEST['top3_limit'] * 100:.1f}% |")
         L.append(f"| 当日基准率 | {d1['基准涨停率'].mean() * 100:.1f}%"
                  f"｜回测 {BACKTEST['pool_limit'] * 100:.1f}% |")
-        L.append(f"| 跨日 AUC | {auc(ev['y_limit'], ev['s_5pct']):.4f}"
+        L.append(f"| 跨日 AUC | {auc(ev['y_limit'], ev['p_limit_cal']):.4f}"
                  f"｜回测 {BACKTEST['auc_limit']:.4f} |")
         # 买点规则第一道门槛是 pred_gap<=0，它准不准直接影响候选池质量，
         # 所以单独摆一行，免得每次都要翻逐日表才知道这个数靠不靠谱。
@@ -878,12 +898,10 @@ def write_markdown(allm: pd.DataFrame, path: Path, top: int = 5,
             n_trig = len(trades)
             if len(done_t):
                 k = int((done_t["收益"] > 0).sum())
-                # 括号里是 179 笔样本外回测（净口径）。胜率不受 0.3% 成本影响：
-                # 没有任何一笔毛收益落在 0~0.3% 之间，扣成本后没有一笔翻符号。
                 L.append(f"| 买点策略 | 触发 {n_trig} 次 → 买到 {len(done_t)} 次，"
                          f"胜率 {k / len(done_t) * 100:.0f}%，"
                          f"均值 {done_t['收益'].mean():+.1f}%"
-                         f"（样本外 179 笔 89.4% / 2026 59 笔 72.9%） |")
+                         f"（旧买点规则在干净基线下仅零星触发，待阶段二/三重构） |")
             else:
                 L.append(f"| 买点策略 | 触发 {n_trig} 次，尚无已结算样本 |")
         # 纸面组合：更严的阈值，只记录不下单。攒够样本再决定要不要换参数，

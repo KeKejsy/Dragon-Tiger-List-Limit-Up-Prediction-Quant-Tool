@@ -62,10 +62,35 @@ def build_price_features(
 
     o, h, l, c, pre = df["open"], df["high"], df["low"], df["close"], df["preclose"]
 
-    # 涨停价逐行算（除权日 preclose 会跳变，必须逐日）
+    # ---- 前复权序列（施工单 F-1）----
+    # 不复权的价格序列在除权日会跳空，p_ret_k / p_ma*_dev / p_rsi14 / p_new_high_20
+    # 全部会读到一个假跌幅：600766 在 2024-06-05 显示 −96.4%（缩股），
+    # 全库有 1,761 条 |涨跌幅| > 11% 的记录，主板不可能跌这么多，全是除权。
+    #
+    # **不能用 preclose/昨收 反推**：实测 800 只票，这个比值恒等于 1，
+    # 说明数据源给的 preclose 就是昨收（未做除权调整），推不出因子。
+    #
+    # 只能用「涨跌幅异常」识别未复权的除权日：
+    #     主板涨跌停 ±10%、ST ±5%，|pct| > 12% 只能是未调整 preclose 的除权跳变。
+    #     复权序列锚定序列首日（严格因果 cumprod，不除以序列末日 _adj.iloc[-1]，
+    #     确保未来新增除权日绝不引起历史行浮点漂移）；
+    #     除权当天 preclose 仍是除权前口径，用除权后开盘价 o 作为当日有效基准 pre_eff，
+    #     避免 p_gap_open / p_amplitude / p_dist_to_limit 在除权日产生 -50% 假崩盘。
+    _pct = (c / pre - 1).replace([np.inf, -np.inf], np.nan)
+    _opct = (o / pre - 1).replace([np.inf, -np.inf], np.nan)
+    _ex = ((_pct.abs() > 0.12) | (_opct.abs() > 0.12)).fillna(False)
+    _ratio = np.where(_ex, 1.0 / (1.0 + _pct.fillna(0.0)), 1.0)
+    _adj = pd.Series(_ratio, index=df.index).cumprod()
+    ac = c * _adj
+    ao, ah, al = o * _adj, h * _adj, l * _adj
+    pre_eff = pd.Series(np.where(_ex, o, pre), index=df.index)
+    df["p_adj_factor"] = _adj.round(6)
+    df["p_is_exdiv"] = _ex.astype(int)
+
+    # 涨停价逐行算（未复权除权日退回 pre_eff，防止算成除权前 2 倍价格）
     lp = np.array([
         limit_price(p, code, is_st, d.date()) if pd.notna(p) and pd.notna(d) else np.nan
-        for p, d in zip(pre, df["date"])
+        for p, d in zip(pre_eff, df["date"])
     ], dtype=float)
     df["p_limit_price"] = lp
 
@@ -90,23 +115,24 @@ def build_price_features(
     grp = (zt == 0).cumsum()
     df["p_zt_streak"] = zt.groupby(grp).cumsum()
 
-    # 收益动量
+    # 收益动量（用前复权，除权日不产生假跌幅）
     for k in (1, 3, 5, 10, 20):
-        df[f"p_ret_{k}"] = c / c.shift(k) - 1
+        df[f"p_ret_{k}"] = ac / ac.shift(k) - 1
 
     # 均线偏离与排列
-    ma5, ma10, ma20 = c.rolling(5).mean(), c.rolling(10).mean(), c.rolling(20).mean()
-    df["p_ma5_dev"] = c / ma5 - 1
-    df["p_ma10_dev"] = c / ma10 - 1
-    df["p_ma20_dev"] = c / ma20 - 1
+    ma5, ma10, ma20 = ac.rolling(5).mean(), ac.rolling(10).mean(), ac.rolling(20).mean()
+    df["p_ma5_dev"] = ac / ma5 - 1
+    df["p_ma10_dev"] = ac / ma10 - 1
+    df["p_ma20_dev"] = ac / ma20 - 1
     df["p_ma_align"] = ((ma5 > ma10) & (ma10 > ma20)).astype(int)
 
     # 波动
-    df["p_rsi14"] = _rsi(c, 14)
-    tr = pd.concat([(h - l), (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
-    df["p_atr14_pct"] = tr.rolling(14).mean() / c
-    df["p_amplitude"] = (h - l) / pre
-    df["p_gap_open"] = o / pre - 1
+    df["p_rsi14"] = _rsi(ac, 14)
+    tr = pd.concat([(ah - al), (ah - ac.shift(1)).abs(), (al - ac.shift(1)).abs()],
+                   axis=1).max(axis=1)
+    df["p_atr14_pct"] = tr.rolling(14).mean() / ac
+    df["p_amplitude"] = (h - l) / pre_eff
+    df["p_gap_open"] = o / pre_eff - 1
 
     # 量能（量比口径用前 k 日均量，不含当日）
     min_p = max(2, vol_window - 2)
@@ -121,7 +147,7 @@ def build_price_features(
         df["p_turnover"] = pd.to_numeric(df["turn"], errors="coerce") / 100.0
 
     # 阶段新高：相对前 20 日最高（min_periods 放宽，避免上市初期全是 NaN）
-    df["p_new_high_20"] = c / c.rolling(20, min_periods=5).max().shift(1) - 1
+    df["p_new_high_20"] = ac / ac.rolling(20, min_periods=5).max().shift(1) - 1
 
     # 上市天数与次新分级。序列起点贴着 data_start → 上市早于数据范围，天数不可知
     listed_before_data = df["date"].iloc[0] <= pd.Timestamp(data_start) + pd.Timedelta(days=7)

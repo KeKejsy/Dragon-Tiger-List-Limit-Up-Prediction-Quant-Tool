@@ -29,6 +29,9 @@ track = importlib.import_module("23_track_live")
 def frame(rows):
     d = pd.DataFrame(rows)
     d["上榜日"] = pd.to_datetime(d["上榜日"])
+    # 判据只看非核心池，没显式给就默认全部算非核心池（等价于旧的全池口径）
+    if "in_core_pool" not in d.columns:
+        d["in_core_pool"] = 0
     return d
 
 
@@ -44,7 +47,7 @@ class TestMarkExtremeDays(unittest.TestCase):
         self.assertEqual(int(out.loc[out["上榜日"] == "2026-11-26", "extreme"].max()), 0)
 
     def test_median_three_times_base_is_extreme(self):
-        # 基准年中位 0.05，某天中位 0.30（6 倍）→ 极端日
+        # 基准年中位 0.05，某天中位 0.60（6 倍）→ 极端日
         rows = [{"上榜日": d, "代码": f"00000{i}", "p_limit": 0.05}
                 for d in ("2026-11-24", "2026-11-25") for i in range(30)]
         rows += [{"上榜日": "2026-11-30", "代码": f"00001{i}", "p_limit": 0.60}
@@ -70,6 +73,81 @@ class TestMarkExtremeDays(unittest.TestCase):
         self.assertNotIn("extreme", d.columns)
 
 
+class TestNonCoreIsTheReference(unittest.TestCase):
+    """判据的分母/分子都只看非核心池。
+
+    核心池（涨幅偏离榜）次日涨停率 24%，非核心池 8.7%，两批票的分数天然不在
+    一个量级。2026-12-02 就是拿全池中位比才擦线误判的：核心池 27/47 把全池
+    中位拉到 35.3%，可回退后核心池 23 只的中位只有 26.4%（正常水平）。
+    """
+
+    def _baseline(self):
+        return [{"上榜日": d, "代码": f"0002{i:02d}", "p_limit": 0.05,
+                 "in_core_pool": 0} for d in ("2026-11-30", "2026-12-01") for i in range(20)]
+
+    def test_strong_core_pool_alone_does_not_trigger(self):
+        # 核心池 30 只 0.65、非核心 10 只 0.05 → 全池中位很高，但不是外推
+        rows = [{"上榜日": "2026-12-02", "代码": f"0000{i:02d}", "p_limit": 0.65,
+                 "in_core_pool": 1} for i in range(30)]
+        rows += [{"上榜日": "2026-12-02", "代码": f"0001{i:02d}", "p_limit": 0.05,
+                  "in_core_pool": 0} for i in range(10)]
+        out = fc.mark_extreme_days(frame(rows + self._baseline()))
+        self.assertEqual(int(out.loc[out["上榜日"] == "2026-12-02", "extreme"].max()), 0)
+
+    def test_hot_noncore_triggers_with_normal_core(self):
+        # 核心池 20 只 0.10（正常）、非核心 12 只 0.50（10 倍）→ 极端日
+        rows = [{"上榜日": "2026-12-02", "代码": f"0000{i:02d}", "p_limit": 0.10,
+                 "in_core_pool": 1} for i in range(20)]
+        rows += [{"上榜日": "2026-12-02", "代码": f"0001{i:02d}", "p_limit": 0.50,
+                  "in_core_pool": 0} for i in range(12)]
+        out = fc.mark_extreme_days(frame(rows + self._baseline()))
+        self.assertEqual(int(out.loc[out["上榜日"] == "2026-12-02", "extreme"].max()), 1)
+
+    def test_thin_noncore_is_not_enough(self):
+        # 非核心池只有 6 只，中位再高也不判 —— 样本太少，中位不稳
+        rows = [{"上榜日": "2026-12-02", "代码": f"0000{i:02d}", "p_limit": 0.10,
+                 "in_core_pool": 1} for i in range(20)]
+        rows += [{"上榜日": "2026-12-02", "代码": f"0001{i:02d}", "p_limit": 0.70,
+                  "in_core_pool": 0} for i in range(6)]
+        out = fc.mark_extreme_days(frame(rows + self._baseline()))
+        self.assertEqual(int(out.loc[out["上榜日"] == "2026-12-02", "extreme"].max()), 0)
+
+    def test_base_ignores_core_pool_scores(self):
+        # 核心池那批 0.80 不该抬高分母
+        rows = [{"上榜日": d, "代码": f"0000{i:02d}", "p_limit": 0.80,
+                 "in_core_pool": 1} for d in ("2026-11-30", "2026-12-01") for i in range(30)]
+        rows += [{"上榜日": d, "代码": f"0001{i:02d}", "p_limit": 0.05,
+                  "in_core_pool": 0} for d in ("2026-11-30", "2026-12-01") for i in range(30)]
+        base = fc.noncore_base_median(frame(rows))
+        self.assertAlmostEqual(float(base.loc[2026]), 0.05, places=6)
+
+    def test_limit_up_in_other_pool_not_mistaken_for_extrapolation(self):
+        # 大盘暴涨日：15 只真涨停股（p_is_zt=1）因偏离不足 7% 掉进 in_core_pool=0，
+        # 模型合理打高分 0.55，另 12 只未涨停非核心票仅 0.06 → 不应误判为外推极端日
+        rows = [{"上榜日": "2026-12-02", "代码": f"0000{i:02d}", "p_limit": 0.55,
+                 "in_core_pool": 0, "p_is_zt": 1} for i in range(15)]
+        rows += [{"上榜日": "2026-12-02", "代码": f"0001{i:02d}", "p_limit": 0.06,
+                  "in_core_pool": 0, "p_is_zt": 0} for i in range(12)]
+        base = [{"上榜日": d, "代码": f"0002{i:02d}", "p_limit": 0.05,
+                 "in_core_pool": 0, "p_is_zt": 0}
+                for d in ("2026-11-30", "2026-12-01") for i in range(20)]
+        out = fc.mark_extreme_days(frame(rows + base))
+        self.assertEqual(int(out.loc[out["上榜日"] == "2026-12-02", "extreme"].max()), 0)
+
+    def test_no_intra_year_future_lookahead(self):
+        # 年初某天中位 0.14（前两日基准 0.06，未过 3 倍线），下半年大量 0.03 不得倒推把年初改判成极端日
+        early = [{"上榜日": d, "代码": f"0000{i:02d}", "p_limit": 0.06, "in_core_pool": 0}
+                 for d in ("2026-01-05", "2026-01-06") for i in range(15)]
+        target = [{"上榜日": "2026-01-07", "代码": f"0001{i:02d}", "p_limit": 0.14, "in_core_pool": 0}
+                  for i in range(15)]
+        future = [{"上榜日": f"2026-06-{k:02d}", "代码": f"0002{i:02d}", "p_limit": 0.03, "in_core_pool": 0}
+                  for k in range(1, 15) for i in range(15)]
+        out_trunc = fc.mark_extreme_days(frame(early + target))
+        out_full = fc.mark_extreme_days(frame(early + target + future))
+        self.assertEqual(int(out_trunc.loc[out_trunc["上榜日"] == "2026-01-07", "extreme"].max()), 0)
+        self.assertEqual(int(out_full.loc[out_full["上榜日"] == "2026-01-07", "extreme"].max()), 0)
+
+
 class TestOosExcludesExtreme(unittest.TestCase):
     """复核口径必须跳过极端日的行，否则会交易实盘不会买的票。"""
 
@@ -90,7 +168,7 @@ class TestOosExcludesExtreme(unittest.TestCase):
         for day, ext in (("2026-11-24", 0), ("2026-11-26", 1), ("2026-11-27", 0)):
             rows.append({"上榜日": pd.Timestamp(day), "代码": "000001",
                          "p_limit_cal": 0.80, "pred_gap": -1.0, "gap": -1.0,
-                         "extreme": ext})
+                         "extreme": ext, "in_core_pool": 0})
         self.oos = root / "oos.parquet"
         pd.DataFrame(rows).to_parquet(self.oos, index=False)
 

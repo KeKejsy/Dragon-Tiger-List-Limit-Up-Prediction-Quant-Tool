@@ -27,6 +27,22 @@ FEATURE_GROUPS: dict[str, list[str]] = {
 }
 ALL_FEATURES: list[str] = [c for cols in FEATURE_GROUPS.values() for c in cols]
 
+# 训练时剔除的特征（2026-12-03 重训，施工单 P1-15 / F-2 + 阶段一共线清理）。
+# 只是不进模型，列还留在表里 —— 下游对账、复核与注册表计数单测还要用。
+#   f_is_st               常量（全 0），且与原始 is_st 完全重复
+#   p_is_new_listed       常量（主板样本里没有次新）
+#   f_mkt_n_lhb           ≡ f_peer_n（同日全池只数）
+#   f_mkt_n_core          ≡ f_core_n（当日核心池只数）
+#   s_n_bars              补齐分钟线后仍 61,842 个 48 + 1 个 47，零方差
+#   s_close_dist_to_limit ≡ p_dist_to_limit（r = 1.0000）
+#   s_first_idx           ≡ s_first_minute / 5 - 1（r = 1.0000）
+#   s_seal_secs           ≡ s_seal_ratio * 14400（r = 1.0000）
+#   p_turnover            ≈ f_turnover（r = 0.9999，且日线版有 2.0% 缺失、龙虎榜版 0 缺失）
+DROPPED_FEATURES: set[str] = {
+    "f_is_st", "p_is_new_listed", "f_mkt_n_lhb", "f_mkt_n_core", "s_n_bars",
+    "s_close_dist_to_limit", "s_first_idx", "s_seal_secs", "p_turnover",
+}
+
 
 def build_feature_table(
     lhb: pd.DataFrame,
@@ -65,8 +81,9 @@ def build_feature_table(
 
 
 def available_features(df: pd.DataFrame) -> list[str]:
-    """当前表里实际存在的特征列（保持注册表顺序）。"""
-    return [c for c in ALL_FEATURES + OPTIONAL_PRICE_FEATURES if c in df.columns]
+    """当前表里实际存在的特征列（保持注册表顺序，剔除 DROPPED_FEATURES）。"""
+    return [c for c in ALL_FEATURES + OPTIONAL_PRICE_FEATURES
+            if c in df.columns and c not in DROPPED_FEATURES]
 
 
 def feature_report(df: pd.DataFrame, top: int = 40) -> pd.DataFrame:
