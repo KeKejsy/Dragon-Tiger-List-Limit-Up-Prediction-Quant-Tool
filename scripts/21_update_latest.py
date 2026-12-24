@@ -38,6 +38,7 @@ MINUTE = RAW / "minute"
 PROC = ROOT / "data" / "processed"
 SEAL = PROC / "seal_features.parquet"
 HIST = PROC / "forecast_history.parquet"
+V2_TRACK = PROC / "v2_live_tracking.parquet"
 
 # 买点规则的前半段（与 23_track_live 保持一致）：P(涨停)>=60% 且预期开盘<=0。
 # 这些票需要 T+1/T+2 的日线来结算收益，但它们往往只上榜一天、早就掉出
@@ -163,7 +164,7 @@ def bs_code(code: str) -> str:
 
 # ---------------------------------------------------------------- A 龙虎榜
 def trade_needs(all_days: list[str], lookback: int = 130) -> tuple[set[str], list[str]]:
-    """最近触发买点的股票，以及它们的日线还要补到哪一天（T+2）。
+    """最近触发买点的股票（含 V1 买点与 V2 未结算追踪标的），以及它们的日线还要补到哪一天（T+2/T+3）。
 
     T+2 用上榜日序列往后数两天。序列末尾（T+2 还没发生）就跳过 ——
     否则 target_end 会被推到未来，逼着每只票都白发一次请求。
@@ -172,26 +173,42 @@ def trade_needs(all_days: list[str], lookback: int = 130) -> tuple[set[str], lis
     的买点都能追溯回来。买点一年才四五十笔，130 天最多挑出三四十只，
     多花十几秒，换来的是漏跑多久都不会丢结算。
     """
-    if not HIST.exists():
-        return set(), []
-    try:
-        h = pd.read_parquet(HIST, columns=["代码", "上榜日", "p_limit_cal", "pred_gap"])
-    except Exception:
-        return set(), []
-    h["上榜日"] = pd.to_datetime(h["上榜日"]).dt.strftime("%Y-%m-%d")
-    h = h[h["上榜日"].isin(all_days[-lookback:])]
-    if not len(h):
-        return set(), []
-    bt = h[(h["p_limit_cal"] >= TRADE_P) & (h["pred_gap"] <= TRADE_GAP)]
-    if not len(bt):
-        return set(), []
-    codes = set(bt["代码"].astype(str).str.zfill(6))
+    codes: set[str] = set()
+    days: list[str] = []
     pos = {d: i for i, d in enumerate(all_days)}
-    days = []
-    for t in bt["上榜日"].unique():
-        i = pos.get(t)
-        if i is not None and i + 2 < len(all_days):
-            days.append(all_days[i + 2])
+    recent_days = set(all_days[-lookback:])
+
+    if HIST.exists():
+        try:
+            h = pd.read_parquet(HIST, columns=["代码", "上榜日", "p_limit_cal", "pred_gap"])
+            h["上榜日"] = pd.to_datetime(h["上榜日"]).dt.strftime("%Y-%m-%d")
+            h = h[h["上榜日"].isin(recent_days)]
+            bt = h[(h["p_limit_cal"] >= TRADE_P) & (h["pred_gap"] <= TRADE_GAP)]
+            if len(bt):
+                codes |= set(bt["代码"].astype(str).str.zfill(6))
+                for t in bt["上榜日"].unique():
+                    i = pos.get(t)
+                    if i is not None and i + 2 < len(all_days):
+                        days.append(all_days[i + 2])
+        except Exception:
+            pass
+
+    if V2_TRACK.exists():
+        try:
+            vt = pd.read_parquet(V2_TRACK, columns=["代码", "上榜日", "is_settled"])
+            vt["上榜日"] = pd.to_datetime(vt["上榜日"]).dt.strftime("%Y-%m-%d")
+            unsettled = vt[(~vt["is_settled"].astype(bool)) & vt["上榜日"].isin(recent_days)]
+            if len(unsettled):
+                codes |= set(unsettled["代码"].astype(str).str.zfill(6))
+                for t in unsettled["上榜日"].unique():
+                    i = pos.get(t)
+                    if i is not None:
+                        target_i = min(i + 3, len(all_days) - 1)
+                        if target_i > i:
+                            days.append(all_days[target_i])
+        except Exception:
+            pass
+
     return codes, sorted(set(days))
 
 

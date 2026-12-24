@@ -1,4 +1,6 @@
-# 协作开发指南
+# Glacier 协作开发指南
+
+> 冰川恒静，默有千钧
 
 ## 先弄清一件事：GitHub 上为什么没有数据
 
@@ -25,34 +27,31 @@ git clone https://github.com/KeKejsy/Dragon-Tiger-List-Limit-Up-Prediction-Quant
 cd Dragon-Tiger-List-Limit-Up-Prediction-Quant-Tool
 python -m venv .venv
 ./.venv/Scripts/python.exe -m pip install -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple
-./.venv/Scripts/python.exe -m unittest discover tests   # 应输出 Ran 141 tests ... OK
+./.venv/Scripts/python.exe -m unittest discover tests   # 应输出 Ran 288 tests ... OK
 ```
 
 代码到这一步就能跑测试了，但**跑模型还缺数据**。
 
 ## 数据怎么拿（两条路）
 
-### 路线 A：直接下载成品数据集（推荐，适合只做建模/改模型的人）
+### 路线 A：直接下载成品数据集（适合只做建模/改模型的人）
 
-不需要重跑管线。从 Releases 页面下载 `data_v1.zip`，解压到 `data/processed/`：
-
-```bash
-./.venv/Scripts/python.exe scripts/00_get_data.py --download
-```
-
-拿到的是建模所需的两份文件：`dataset_v1.parquet`（75 特征 + 标签）、`seal_features.parquet`。
-
-**约 26 MB，解压即用。** 只改模型、改标签、做回测的话，这条路够。
+从 GitHub Releases 页面下载成品压缩包并解压到 `data/processed/`（含 `dataset_v1.parquet`、`seal_features.parquet` 等清洗后特征表），解压即用。
 
 ### 路线 B：自己跑一遍数据管线（适合改特征/加数据源的人）
 
 ```bash
-./.venv/Scripts/python.exe scripts/01_fetch_lhb.py        # 龙虎榜，约 2.5 分钟
-./.venv/Scripts/python.exe scripts/04b_fetch_daily_sina.py # 日线（新浪源，稳）
-./.venv/Scripts/python.exe scripts/02_fetch_minute.py      # 5 分钟线，最慢，6 小时+
+./.venv/Scripts/python.exe scripts/01_fetch_lhb.py                 # 龙虎榜，约 2.5 分钟
+./.venv/Scripts/python.exe scripts/01b_fetch_lhb_seats.py          # 买卖前五营业部席位明细
+./.venv/Scripts/python.exe scripts/01c_fetch_sector_map.py         # 官方二级行业映射
+./.venv/Scripts/python.exe scripts/04b_fetch_daily_sina.py         # 日线（新浪源，稳）
+./.venv/Scripts/python.exe scripts/02_fetch_minute.py              # 5 分钟线，最慢，6 小时+
 ./.venv/Scripts/python.exe scripts/03_build_features.py
-./.venv/Scripts/python.exe scripts/05_build_dataset.py
+./.venv/Scripts/python.exe scripts/03b_build_seat_features.py
 ./.venv/Scripts/python.exe scripts/10_build_seal_features.py
+./.venv/Scripts/python.exe scripts/10b_build_intraday_and_regime.py
+./.venv/Scripts/python.exe scripts/10c_build_sector_features.py
+./.venv/Scripts/python.exe scripts/05_build_dataset.py
 ```
 
 **注意**：东财 `stock_zh_a_hist_em` 限流极狠（约 700 只后触发，冷却 40 分钟以上，重试会延长冷却）。日线请用新浪源 `04b`。5 分钟线只有 baostock 有，2020 年起、需要断点续传，跑一整晚是正常的。
@@ -126,8 +125,7 @@ test: 补 NDCG 手算校验
 
 ### 4. 新特征必须做消融
 
-加特征不看单跑效果，看「加进去 AUC 涨多少」。同一个折、同一个种子、只换特征集。
-现成脚本：`scripts/20_probe_feature_value.py`。
+加特征不看单跑效果，看「加进去 AUC / RankIC 涨多少」。同一个折、同一个种子、只换特征集，统一在 `scripts/29_deep_upgrade_lab.py` 做消融验证。
 
 **ΔAUC < 0.005 基本等于白加** —— 换种子就能抖出来。没有消融就提 PR，会被打回去。
 

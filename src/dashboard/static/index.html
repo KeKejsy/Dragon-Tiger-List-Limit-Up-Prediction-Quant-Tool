@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark" data-layout="full">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Glacier — 冰川恒静，默有千钧 | 龙虎榜量化主控终端</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.5" />
+</head>
+<body class="intro-active">
+  <!-- 开场手写渐变与 3D 穿透动画遮罩（Hello Snow -> welcome to glacier） -->
+  <div id="glacier-intro" class="glacier-intro" role="dialog" aria-modal="true" aria-label="开场动画 Hello Snow, welcome to glacier">
+    <canvas id="glacier-intro-canvas" class="glacier-intro-canvas"></canvas>
+    <button id="glacier-intro-skip" type="button" class="glacier-intro-skip" title="点击任意处或按 Esc 跳过开场">
+      <span>点击任意处或按 Esc 跳过</span>
+    </button>
+  </div>
+
+  <a href="#main-workbench" class="skip-link">跳至主控工作台</a>
+
+  <!-- 顶部精密状态栏（52px App Shell Header） -->
+  <header class="topbar" role="banner">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none">
+            <path d="M3 16.5L9.2 10.3L13.5 14.6L21 7" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M16 7H21V12" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="brand-meta">
+          <div class="brand-title-row">
+            <h1 class="brand-title">Glacier</h1>
+            <span class="ver-chip mono" id="top-model-chip">V2.0 / 2槽×25%</span>
+          </div>
+          <span class="brand-sub">冰川恒静，默有千钧 / A股主板 09:25 竞价量化主控</span>
+        </div>
+      </div>
+
+      <!-- 中央实时遥测条 -->
+      <div class="telemetry-strip" aria-label="实时市场与连接遥测">
+        <div id="sse-pill" class="tele-chip tele-live" role="status" aria-live="polite" aria-atomic="true">
+          <span class="pulse-dot" aria-hidden="true"></span>
+          <span id="sse-text">连接中</span>
+        </div>
+
+        <div id="market-phase-pill" class="tele-chip tele-neutral">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M12 7V12L15 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span id="market-phase-text">--</span>
+        </div>
+
+        <div class="tele-chip tele-countdown full-only" title="距离下一次 09:25:05 自动竞价选股倒计时">
+          <span class="tele-k">09:25 倒计时</span>
+          <span id="top-cd-0925" class="mono tele-v">--:--:--</span>
+        </div>
+
+        <div class="clock-box mono" id="live-clock" aria-label="当前系统时间">--:--:--</div>
+      </div>
+
+      <!-- 右侧视图与系统控制 -->
+      <div class="topbar-controls">
+        <div class="segmented" role="group" aria-label="3:2 屏幕视图切换">
+          <button id="btn-layout-full" type="button" class="seg-btn active" data-layout-mode="full" aria-pressed="true" title="大屏主控（适合 3:2 屏幕全屏分析与复盘）">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="3" y="4" width="18" height="16" rx="2.5" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M9 4V20" stroke="currentColor" stroke-width="1.8"/>
+            </svg>
+            <span>大屏主控</span>
+          </button>
+          <button id="btn-layout-compact" type="button" class="seg-btn" data-layout-mode="compact" aria-pressed="false" title="紧凑盯盘（460px 侧边 HUD，适合并排券商软件挂单）">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="6" y="3" width="12" height="18" rx="2.5" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M9 8H15M9 12H15M9 16H12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <span>紧凑盯盘</span>
+          </button>
+        </div>
+
+        <button id="btn-refresh" type="button" class="icon-btn" aria-label="立即刷新看板状态" title="刷新状态 (快捷键 R)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M21 12A9 9 0 1 1 18.36 5.64" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M21 4V9H16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+
+        <button id="btn-sound" type="button" class="icon-btn" aria-label="切换推送提示音" aria-pressed="true" title="切换推送提示音">
+          <svg id="icon-sound-on" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M11 5L6 9H2V15H6L11 19V5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M15.54 8.46C16.48 9.4 17 10.67 17 12C17 13.33 16.48 14.6 15.54 15.54" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M19.07 4.93C20.94 6.81 22 9.35 22 12C22 14.65 20.94 17.19 19.07 19.07" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <svg id="icon-sound-off" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M11 5L6 9H2V15H6L11 19V5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M22 9L16 15M16 9L22 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+        </button>
+
+        <button id="btn-theme" type="button" class="icon-btn" aria-label="切换深色或浅色主题" title="切换深色 / 浅色模式">
+          <svg id="icon-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M12 2V4.5M12 19.5V22M4.93 4.93L6.7 6.7M17.3 17.3L19.07 19.07M2 12H4.5M19.5 12H22M4.93 19.07L6.7 17.3M17.3 6.7L19.07 4.93" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <svg id="icon-moon" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- App Shell 主骨架：左侧常驻控制栏 + 右侧数据主工作台 -->
+  <div class="app-shell">
+    <!-- 紧凑盯盘模式专属顶部快捷 HUD 条（大屏自动隐藏） -->
+    <div class="compact-hud compact-only" aria-label="紧凑盯盘快捷条">
+      <div class="compact-hud-top">
+        <div class="compact-health-pill" id="compact-health-pill">
+          <span class="status-dot ok" id="compact-health-dot" aria-hidden="true"></span>
+          <span id="compact-health-text">检测中</span>
+          <span class="mono muted-sep" id="compact-slot-text">2槽×25%</span>
+        </div>
+        <div class="compact-cd">
+          <span class="muted-xs">09:25</span>
+          <span id="compact-cd-0925" class="mono cd-accent">--:--:--</span>
+        </div>
+      </div>
+      <div class="compact-hud-actions">
+        <button type="button" class="btn btn-primary btn-sm" data-job="rescore_live">09:25 实时选股</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-job="rescore_replay">最新回放</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-job="post_close_update">盘后更新</button>
+      </div>
+    </div>
+
+    <!-- 左侧常驻命令栏（Command Rail，大屏显示） -->
+    <aside class="rail full-only" aria-label="系统风控与自动化调度控制栏">
+      <!-- 1. 模型健康总闸与仓位可视化 -->
+      <section class="panel rail-card">
+        <div class="rail-section-head">
+          <span class="kicker">风控总闸</span>
+          <span id="health-level-badge" class="status-pill status-ok">
+            <span class="status-icon" id="health-level-icon" aria-hidden="true"></span>
+            <span id="health-level-label">检测中</span>
+          </span>
+        </div>
+
+        <p id="health-verdict-title" class="verdict-copy">正在读取四层防失效巡检状态...</p>
+        <p id="health-verdict-sub" class="muted-xs mono">上次巡检 --</p>
+
+        <!-- 仓位槽位分配可视化条 -->
+        <div class="exposure-block">
+          <div class="exposure-head">
+            <span class="meta-label">有效仓位配额</span>
+            <span id="health-size-pill" class="mono exposure-val">50% (2×25%)</span>
+          </div>
+          <div class="slot-bar" id="slot-allocation-bar" role="img" aria-label="仓位槽位分配比例">
+            <div class="slot-seg slot-1" id="slot-seg-1" style="width: 25%"></div>
+            <div class="slot-seg slot-2" id="slot-seg-2" style="width: 25%"></div>
+            <div class="slot-seg slot-cash" id="slot-seg-cash" style="width: 50%"></div>
+          </div>
+          <div class="slot-legend mono">
+            <span><i class="leg-dot leg-s1"></i>槽1 <b id="leg-s1-pct">25%</b></span>
+            <span><i class="leg-dot leg-s2"></i>槽2 <b id="leg-s2-pct">25%</b></span>
+            <span><i class="leg-dot leg-cash"></i>现金 <b id="leg-cash-pct">50%</b></span>
+          </div>
+        </div>
+
+        <!-- 冻结模型指纹 -->
+        <dl class="kv-list">
+          <div class="kv-row">
+            <dt>模型版本</dt>
+            <dd id="meta-model-ver" class="mono">--</dd>
+          </div>
+          <div class="kv-row">
+            <dt>训练截止</dt>
+            <dd id="meta-cutoff" class="mono">--</dd>
+          </div>
+          <div class="kv-row">
+            <dt>最新追踪日</dt>
+            <dd id="meta-data-day" class="mono">--</dd>
+          </div>
+          <div class="kv-row">
+            <dt>模型服役</dt>
+            <dd id="meta-age" class="mono">--</dd>
+          </div>
+        </dl>
+      </section>
+
+      <!-- 2. 自动化定时任务引擎 -->
+      <section class="panel rail-card">
+        <div class="rail-section-head">
+          <span class="kicker">自动化引擎</span>
+          <span class="tag tag-blue">交易日闭环</span>
+        </div>
+
+        <div class="sched-item">
+          <div class="sched-row-top">
+            <div>
+              <div class="sched-name">09:25:05 竞价选股</div>
+              <div class="sched-next mono">下次 <span id="next-0925">--</span></div>
+            </div>
+            <label class="switch" title="开关 09:25:05 自动开盘选股">
+              <input type="checkbox" id="toggle-0925" checked aria-label="开关 09:25:05 自动开盘选股" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="sched-cd-bar">
+            <span class="muted-xs">触发倒计时</span>
+            <span id="cd-0925" class="mono cd-accent">--:--:--</span>
+          </div>
+        </div>
+
+        <div class="sched-item">
+          <div class="sched-row-top">
+            <div>
+              <div class="sched-name">18:30:00 盘后更新</div>
+              <div class="sched-next mono">下次 <span id="next-1830">--</span></div>
+            </div>
+            <label class="switch" title="开关 18:30:00 自动盘后数据更新">
+              <input type="checkbox" id="toggle-1830" checked aria-label="开关 18:30:00 自动盘后数据更新" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="sched-cd-bar">
+            <span class="muted-xs">触发倒计时</span>
+            <span id="cd-1830" class="mono">--:--:--</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. 手动执行命令台（唯一主 CTA + 危险区隔离） -->
+      <section class="panel rail-card">
+        <div class="rail-section-head">
+          <span class="kicker">手动干预</span>
+          <span class="muted-xs">全程记入审计</span>
+        </div>
+
+        <div class="cmd-stack">
+          <button type="button" class="btn btn-primary btn-block" data-job="rescore_live">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M13 2L3 14H12L11 22L21 10H12L13 2Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+            </svg>
+            <span>立即 09:25 实时选股</span>
+          </button>
+
+          <div class="cmd-grid-2">
+            <button type="button" class="btn btn-secondary" data-job="rescore_replay">最新日回放</button>
+            <button type="button" class="btn btn-secondary" data-job="post_close_update">盘后更新</button>
+          </div>
+        </div>
+
+        <div class="danger-zone">
+          <span class="danger-label">低频维护区（季度或过期锁触发）</span>
+          <button type="button" class="btn btn-danger-outline btn-block" data-job="retrain_v2">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 9V13M12 17H12.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+              <path d="M10.29 3.86L1.82 18A2 2 0 0 0 3.53 21H20.47A2 2 0 0 0 22.18 18L13.71 3.86A2 2 0 0 0 10.29 3.86Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            </svg>
+            <span>季度重训 V2 冻结模型</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 4. 执行纪律备忘 -->
+      <section class="panel rail-card rail-note">
+        <div class="rail-section-head">
+          <span class="kicker">盘口执行纪律</span>
+        </div>
+        <ol class="discipline-list">
+          <li><span class="mono step-t">09:25:05</span> 自动拉取全主板开盘价重打分</li>
+          <li><span class="mono step-t">09:26–29</span> 按限价单 <span class="mono">开盘×1.003</span> 挂单</li>
+          <li><span class="mono step-t">09:30:00</span> 首拍成交，严禁拖至 09:35 追高</li>
+          <li><span class="mono step-t">T+1/T+2</span> 封板续持，否则 T+2 早盘均价卖</li>
+        </ol>
+      </section>
+    </aside>
+
+    <!-- 右侧核心数据主工作台 -->
+    <main id="main-workbench" class="stage" tabindex="-1">
+      <!-- 顶部全局异常 / 熔断 / 黄金执行窗 / 任务进度横幅 -->
+      <div id="global-banner" class="banner hidden" role="alert">
+        <div class="banner-left">
+          <span id="banner-icon" class="banner-icon" aria-hidden="true"></span>
+          <div>
+            <div id="banner-title" class="banner-title"></div>
+            <div id="banner-desc" class="banner-desc"></div>
+          </div>
+        </div>
+        <div id="banner-right" class="banner-right"></div>
+      </div>
+
+      <!-- 一、四层防失效模型健康看板（Bullet Chart 阈值可视化） -->
+      <section class="panel section-health" aria-label="四层防失效模型健康看板">
+        <div class="section-head">
+          <div>
+            <div class="title-cluster">
+              <h2 class="section-title">策略模型健康看板</h2>
+              <span class="tag tag-neutral full-only">四层防失效硬熔断</span>
+            </div>
+            <p class="section-sub full-only">任一层触发红线即自动锁定禁买（size_mult = 0.0），警戒态单票仓位自动减半至 12.5%</p>
+          </div>
+          <div class="head-right compact-only">
+            <span id="health-badge-compact" class="status-pill status-ok">检测中</span>
+          </div>
+          <div class="legend-inline full-only" aria-hidden="true">
+            <span class="leg-item"><i class="zone-swatch z-ok"></i>安全区</span>
+            <span class="leg-item"><i class="zone-swatch z-warn"></i>警戒区</span>
+            <span class="leg-item"><i class="zone-swatch z-halt"></i>熔断红线</span>
+          </div>
+        </div>
+
+        <div class="layers-grid" id="health-layers-grid">
+          <div class="layer-card" id="layer-1">
+            <div class="layer-head">
+              <span class="layer-title">L1 模型排序力</span>
+              <span class="layer-chip status-ok" id="l1-status">--</span>
+            </div>
+            <div class="layer-primary mono" id="l1-main">--</div>
+            <div class="layer-meta mono" id="l1-meta">近60日全池 --</div>
+            <div class="bullet-wrap" id="l1-bullet" aria-hidden="true"></div>
+            <div class="layer-rule mono">熔断 &lt;0.500 / 警戒 &lt;0.520</div>
+          </div>
+
+          <div class="layer-card" id="layer-2">
+            <div class="layer-head">
+              <span class="layer-title">L2 实盘盈亏与连亏</span>
+              <span class="layer-chip status-ok" id="l2-status">--</span>
+            </div>
+            <div class="layer-primary mono" id="l2-main">--</div>
+            <div class="layer-meta mono" id="l2-meta">滚动30笔 --</div>
+            <div class="bullet-wrap" id="l2-bullet" aria-hidden="true"></div>
+            <div class="layer-rule mono">熔断 胜&lt;37% 或 连亏≥8</div>
+          </div>
+
+          <div class="layer-card" id="layer-3">
+            <div class="layer-head">
+              <span class="layer-title">L3 组合回撤底线</span>
+              <span class="layer-chip status-ok" id="l3-status">--</span>
+            </div>
+            <div class="layer-primary mono" id="l3-main">--</div>
+            <div class="layer-meta mono" id="l3-meta">4年最大回撤 --</div>
+            <div class="bullet-wrap" id="l3-bullet" aria-hidden="true"></div>
+            <div class="layer-rule mono">警戒 ≤-15% / 硬熔断 ≤-22%</div>
+          </div>
+
+          <div class="layer-card" id="layer-4">
+            <div class="layer-head">
+              <span class="layer-title">L4 季度过期与漂移</span>
+              <span class="layer-chip status-ok" id="l4-status">--</span>
+            </div>
+            <div class="layer-primary mono" id="l4-main">--</div>
+            <div class="layer-meta mono" id="l4-meta">20日触发率 --</div>
+            <div class="bullet-wrap" id="l4-bullet" aria-hidden="true"></div>
+            <div class="layer-rule mono">警戒 &gt;95天 / 过期熔断 &gt;125天</div>
+          </div>
+        </div>
+
+        <div id="health-reasons-box" class="alert-reasons hidden" role="alert"></div>
+      </section>
+
+      <!-- 二、双策略核心工作区（V2 主策略执行舱 + V1 涨停观察榜） -->
+      <section class="workspace-grid" aria-label="选股策略池">
+        <!-- V2 主策略卡片 -->
+        <article class="panel strategy-primary" id="card-v2">
+          <div class="section-head">
+            <div>
+              <div class="title-cluster">
+                <h2 class="section-title" id="v2-name">V2 09:25 竞价低吸双轨集成</h2>
+                <span id="v2-mode-pill" class="tag tag-blue">--</span>
+              </div>
+              <p class="section-sub" id="v2-role">主交易策略（2槽 × 25% 半仓上限 / 180日滚动分位 ≥ 95% / 09:25跳空 ≤ -2.0%）</p>
+            </div>
+            <div class="target-day-box">
+              <span class="meta-label">目标交易日</span>
+              <span id="v2-target-day" class="mono target-day-val">--</span>
+            </div>
+          </div>
+
+          <!-- 5 项核心绩效指标带 -->
+          <div class="kpi-strip">
+            <div class="kpi-tile kpi-hero">
+              <span class="kpi-label">当日预期收益</span>
+              <span id="v2-kpi-exp" class="kpi-val mono">--</span>
+              <span id="v2-kpi-exp-sub" class="kpi-sub mono">--</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">样本外胜率</span>
+              <span id="v2-kpi-win" class="kpi-val mono">--</span>
+              <span id="v2-kpi-trades" class="kpi-sub mono">--</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">单笔净均值</span>
+              <span id="v2-kpi-mean" class="kpi-val mono">--</span>
+              <span id="v2-kpi-med" class="kpi-sub mono">--</span>
+            </div>
+            <div class="kpi-tile full-only">
+              <span class="kpi-label">4年复利年化</span>
+              <span id="v2-kpi-cagr" class="kpi-val mono">--</span>
+              <span id="v2-kpi-mdd" class="kpi-sub mono">--</span>
+            </div>
+            <div class="kpi-tile full-only">
+              <span class="kpi-label">夏普比率</span>
+              <span id="v2-kpi-sharpe" class="kpi-val mono">--</span>
+              <span id="v2-kpi-eq" class="kpi-sub mono">--</span>
+            </div>
+          </div>
+
+          <!-- 当日选股执行清单（置于图表之上，零滚动直达委托价） -->
+          <div class="picks-block">
+            <div class="block-head">
+              <div class="title-cluster">
+                <h3 class="block-title">当日选股执行清单</h3>
+                <span id="v2-picks-count" class="count-pill mono">0 标的</span>
+              </div>
+              <div class="block-tools">
+                <span id="v2-gen-time" class="mono muted-xs">--</span>
+                <button id="btn-copy-all" type="button" class="btn-ghost mono hidden" title="一键复制全部建议委托">复制全部</button>
+              </div>
+            </div>
+            <div id="v2-picks-container" class="picks-list">
+              <div class="empty-state">正在加载选股结果...</div>
+            </div>
+          </div>
+
+          <!-- 交互式双层净值与水下回撤图（大屏展示，支持时间区间切换与悬浮十字光标） -->
+          <div class="chart-card full-only">
+            <div class="chart-head">
+              <div>
+                <h3 class="block-title">2023–2026 样本外复利净值与水下回撤</h3>
+                <div class="chart-readout mono" id="chart-hover-readout">悬浮或按左右方向键查看历史时点净值与回撤</div>
+              </div>
+              <div class="segmented segmented-xs" id="chart-range-tabs" role="group" aria-label="净值曲线时间范围">
+                <button type="button" class="seg-btn active" data-range="all" aria-pressed="true">全部 4年</button>
+                <button type="button" class="seg-btn" data-range="2y" aria-pressed="false">近 2 年</button>
+                <button type="button" class="seg-btn" data-range="1y" aria-pressed="false">近 1 年</button>
+                <button type="button" class="seg-btn" data-range="ytd" aria-pressed="false">2026</button>
+              </div>
+            </div>
+
+            <div class="chart-stage" id="equity-chart-stage" tabindex="0" role="img" aria-label="2023至2026样本外复利净值与回撤曲线，支持左右方向键查看明细">
+              <svg id="v2-equity-svg" class="equity-svg" viewBox="0 0 720 204" preserveAspectRatio="none"></svg>
+              <div id="chart-tooltip" class="chart-tooltip hidden" role="tooltip"></div>
+            </div>
+
+            <div class="chart-footer">
+              <div id="chart-yearly-chips" class="yearly-chips mono"></div>
+              <span class="muted-xs mono">2槽×25% 真实占资 / 30bp 成本</span>
+            </div>
+          </div>
+
+          <!-- 未入围高分标的诊断（折叠，大屏展开） -->
+          <details class="near-miss full-only">
+            <summary>
+              <span class="nm-title"><span class="nm-caret" aria-hidden="true">▸</span>未入围高分标的诊断（高分但被 09:25 跳空门槛过滤）</span>
+              <span id="nearmiss-count" class="mono muted-xs">0 只</span>
+            </summary>
+            <div id="v2-nearmiss-table" class="mini-table-wrap"></div>
+          </details>
+        </article>
+
+        <!-- V1 观察参考策略卡片 -->
+        <article class="panel strategy-secondary" id="card-v1">
+          <div class="section-head">
+            <div>
+              <div class="title-cluster">
+                <h2 class="section-title">V1 T+1 涨停概率观察榜</h2>
+                <span class="tag tag-neutral">只读参考</span>
+              </div>
+              <p class="section-sub">66 维干净底座排序（仅作次日强弱温度计，不直接下单）</p>
+            </div>
+            <div class="target-day-box">
+              <span class="meta-label">数据基准日</span>
+              <span id="v1-data-day" class="mono target-day-val">--</span>
+            </div>
+          </div>
+
+          <div class="kpi-strip kpi-strip-3">
+            <div class="kpi-tile">
+              <span class="kpi-label">Top1 涨停率</span>
+              <span id="v1-kpi-t1" class="kpi-val mono">59.9%</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">Top3 涨停率</span>
+              <span id="v1-kpi-t3" class="kpi-val mono">51.1%</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">样本外 AUC</span>
+              <span id="v1-kpi-auc" class="kpi-val mono">0.7722</span>
+            </div>
+          </div>
+
+          <div id="v1-extreme-note" class="inline-warn hidden" role="status">
+            当日触发极端日自检：已自动回退至核心池/涨停股排序
+          </div>
+
+          <div class="table-toolbar full-only">
+            <div class="search-field">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="1.8"/>
+                <path d="M20 20L16.5 16.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              </svg>
+              <label for="v1-search" class="sr-only">筛选观察榜股票代码或名称</label>
+              <input id="v1-search" type="search" placeholder="筛选代码 / 名称..." autocomplete="off" />
+            </div>
+            <span class="muted-xs">点击表头可排序</span>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table" id="v1-table">
+              <thead>
+                <tr>
+                  <th aria-sort="ascending">
+                    <button type="button" class="th-sort active" data-v1-sort="rank"># <span class="sort-ind">↑</span></button>
+                  </th>
+                  <th>标的</th>
+                  <th class="num" aria-sort="none">
+                    <button type="button" class="th-sort" data-v1-sort="p_limit_pct">P(涨停) <span class="sort-ind"></span></button>
+                  </th>
+                  <th class="num" aria-sort="none">
+                    <button type="button" class="th-sort" data-v1-sort="pred_gap_pct">预期开盘 <span class="sort-ind"></span></button>
+                  </th>
+                  <th class="num full-only" aria-sort="none">
+                    <button type="button" class="th-sort" data-v1-sort="t_pct_chg">T日涨幅 <span class="sort-ind"></span></button>
+                  </th>
+                  <th class="full-only">状态</th>
+                </tr>
+              </thead>
+              <tbody id="v1-tbody">
+                <tr><td colspan="6" class="empty-cell">加载中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
+      <!-- 三、运行与审计日志区（终端风格，支持分类过滤、关键词检索与 CSV 导出） -->
+      <section class="panel section-logs" aria-label="运行与审计日志区">
+        <div class="section-head log-head">
+          <div>
+            <div class="title-cluster">
+              <h2 class="section-title">运行与审计日志</h2>
+              <span id="log-count-pill" class="count-pill mono">0 条</span>
+            </div>
+            <p class="section-sub full-only">按时间倒序永久留痕全部自动调度、人工触发、选股推送与风控告警</p>
+          </div>
+
+          <div class="log-controls">
+            <div class="search-field search-sm full-only">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" stroke="currentColor" stroke-width="1.8"/>
+                <path d="M20 20L16.5 16.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              </svg>
+              <label for="log-search" class="sr-only">搜索运行日志</label>
+              <input id="log-search" type="search" placeholder="搜索日志关键词..." autocomplete="off" />
+            </div>
+
+            <div class="segmented segmented-xs" id="log-filters" role="group" aria-label="日志分类筛选">
+              <button type="button" class="seg-btn active" data-log-filter="ALL" aria-pressed="true">全部</button>
+              <button type="button" class="seg-btn" data-log-filter="SIGNAL" aria-pressed="false">信号</button>
+              <button type="button" class="seg-btn" data-log-filter="AUTO" aria-pressed="false">定时</button>
+              <button type="button" class="seg-btn" data-log-filter="HEALTH" aria-pressed="false">风控</button>
+              <button type="button" class="seg-btn" data-log-filter="ERROR" aria-pressed="false">异常</button>
+            </div>
+
+            <button id="btn-export-logs" type="button" class="btn-ghost full-only" title="导出当前筛选日志为 CSV">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M12 3V15M12 15L7 10M12 15L17 10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M4 17V19A2 2 0 0 0 6 21H18A2 2 0 0 0 20 19V17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              </svg>
+              <span>导出</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="log-list" class="log-list" role="log" aria-live="polite">
+          <div class="empty-state">暂无运行记录</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 高风险操作二次确认弹窗（支持键盘焦点陷阱与 Escape 关闭） -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-body">
+    <div class="modal-sheet" id="modal-sheet">
+      <div class="modal-head">
+        <div class="modal-icon" id="modal-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M12 9V13M12 17H12.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            <path d="M10.29 3.86L1.82 18A2 2 0 0 0 3.53 21H20.47A2 2 0 0 0 22.18 18L13.71 3.86A2 2 0 0 0 10.29 3.86Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <h3 class="modal-title" id="modal-title">确认执行操作</h3>
+          <p class="modal-body" id="modal-body"></p>
+        </div>
+      </div>
+      <div class="modal-risk-note" id="modal-risk-note"></div>
+      <div class="modal-actions">
+        <button id="modal-cancel" type="button" class="btn btn-secondary">取消 (Esc)</button>
+        <button id="modal-confirm" type="button" class="btn btn-primary">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 非抢焦 Toast 反馈容器 -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
+
+  <script src="/static/intro-data.js?v=1.3"></script>
+  <script src="/static/intro.js?v=1.3"></script>
+  <script src="/static/app.js?v=2.5"></script>
+</body>
+</html>
