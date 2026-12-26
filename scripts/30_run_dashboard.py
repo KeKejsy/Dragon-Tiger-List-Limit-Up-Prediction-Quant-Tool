@@ -11,6 +11,7 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -19,6 +20,42 @@ import webbrowser
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+
+def _is_port_in_use(host: str, port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex((host, port)) == 0
+
+
+def _stop_stale_dashboard_on_port(port: int) -> bool:
+    """若同端口已被旧版 30_run_dashboard.py 占用，仅安全结束该旧进程，避免前端连到过期后端。"""
+    if os.name != "nt":
+        return False
+    my_pid = os.getpid()
+    ps_cmd = (
+        f"$pids = (Get-NetTCPConnection -LocalPort {int(port)} -State Listen -ErrorAction SilentlyContinue).OwningProcess | Select-Object -Unique; "
+        f"foreach ($id in $pids) {{ "
+        f"  if ($id -and $id -ne {my_pid}) {{ "
+        f"    $p = Get-CimInstance Win32_Process -Filter \"ProcessId = $id\" -ErrorAction SilentlyContinue; "
+        f"    if ($p -and $p.CommandLine -like '*30_run_dashboard.py*') {{ "
+        f"      Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; Write-Output $id "
+        f"    }} "
+        f"  }} "
+        f"}}"
+    )
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True, text=True, timeout=5,
+        )
+        stopped = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip().isdigit()]
+        if stopped:
+            time.sleep(0.5)
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _open_app_window(url: str) -> None:
@@ -50,6 +87,13 @@ def main() -> None:
     args = ap.parse_args()
 
     import uvicorn
+
+    if _is_port_in_use(args.host, args.port):
+        if _stop_stale_dashboard_on_port(args.port):
+            print(f"  [自动更新] 已关闭端口 {args.port} 上的旧版量化主控进程，正在启动最新版本...", flush=True)
+        else:
+            print(f"  [错误] 端口 {args.port} 已被其他程序占用，请换用 --port 参数或关闭占用程序。", flush=True)
+            sys.exit(1)
 
     url = f"http://{args.host}:{args.port}"
     print(f"=== Glacier 量化主控终端已启动：{url} ===", flush=True)

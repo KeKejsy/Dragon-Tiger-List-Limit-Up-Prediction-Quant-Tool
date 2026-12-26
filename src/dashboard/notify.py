@@ -82,6 +82,19 @@ def send_single_bark(
                 headers={"Content-Type": "application/json; charset=utf-8"},
                 timeout=timeout,
             )
+            # 兼容部分旧版/反向代理 Bark 服务端仅开放 POST /push + device_key 的场景
+            if r.status_code == 404:
+                parsed = urlsplit(norm_url)
+                segs = [p for p in parsed.path.split("/") if p]
+                if len(segs) == 1 and segs[0].lower() != "push":
+                    push_url = urlunsplit((parsed.scheme, parsed.netloc, "/push", "", ""))
+                    push_payload = dict(payload, device_key=segs[0])
+                    r = requests.post(
+                        push_url,
+                        json=push_payload,
+                        headers={"Content-Type": "application/json; charset=utf-8"},
+                        timeout=timeout,
+                    )
             if r.status_code == 200:
                 try:
                     js = r.json()
