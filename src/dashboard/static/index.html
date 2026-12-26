@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=2.5" />
+  <link rel="stylesheet" href="/static/styles.css?v=2.6" />
 </head>
 <body class="intro-active">
   <!-- 开场手写渐变与 3D 穿透动画遮罩（Hello Snow -> welcome to glacier） -->
@@ -108,6 +108,14 @@
           <svg id="icon-moon" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
+        </button>
+
+        <button id="btn-settings" type="button" class="icon-btn icon-btn-settings" aria-label="打开系统设置" title="系统设置（通知 / 自动化 / 扩展）">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M19.4 15A1.65 1.65 0 0 0 19.73 16.82L19.79 16.88A2 2 0 1 1 16.96 19.71L16.9 19.65A1.65 1.65 0 0 0 15.08 19.32A1.65 1.65 0 0 0 14.08 20.83V21A2 2 0 1 1 10.08 21V20.91A1.65 1.65 0 0 0 9 19.4A1.65 1.65 0 0 0 7.18 19.73L7.12 19.79A2 2 0 1 1 4.29 16.96L4.35 16.9A1.65 1.65 0 0 0 4.68 15.08A1.65 1.65 0 0 0 3.17 14.08H3A2 2 0 1 1 3 10.08H3.09A1.65 1.65 0 0 0 4.6 9A1.65 1.65 0 0 0 4.27 7.18L4.21 7.12A2 2 0 1 1 7.04 4.29L7.1 4.35A1.65 1.65 0 0 0 8.92 4.68H9A1.65 1.65 0 0 0 10 3.17V3A2 2 0 1 1 14 3V3.09A1.65 1.65 0 0 0 15 4.6A1.65 1.65 0 0 0 16.82 4.27L16.88 4.21A2 2 0 1 1 19.71 7.04L19.65 7.1A1.65 1.65 0 0 0 19.32 8.92V9A1.65 1.65 0 0 0 20.83 10H21A2 2 0 1 1 21 14H20.91A1.65 1.65 0 0 0 19.4 15Z" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span id="settings-bark-dot" class="settings-armed-dot hidden" aria-hidden="true"></span>
         </button>
       </div>
     </div>
@@ -560,6 +568,7 @@
             <div class="segmented segmented-xs" id="log-filters" role="group" aria-label="日志分类筛选">
               <button type="button" class="seg-btn active" data-log-filter="ALL" aria-pressed="true">全部</button>
               <button type="button" class="seg-btn" data-log-filter="SIGNAL" aria-pressed="false">信号</button>
+              <button type="button" class="seg-btn" data-log-filter="NOTIFY" aria-pressed="false">通知</button>
               <button type="button" class="seg-btn" data-log-filter="AUTO" aria-pressed="false">定时</button>
               <button type="button" class="seg-btn" data-log-filter="HEALTH" aria-pressed="false">风控</button>
               <button type="button" class="seg-btn" data-log-filter="ERROR" aria-pressed="false">异常</button>
@@ -605,11 +614,203 @@
     </div>
   </div>
 
+  <!-- 系统设置弹窗（双栏可扩展二级菜单：通知 / 自动化 / 系统与扩展） -->
+  <div id="settings-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div class="settings-dialog" id="settings-dialog">
+      <div class="settings-header">
+        <div>
+          <h3 class="settings-title" id="settings-modal-title">系统设置</h3>
+          <p class="settings-sub">私有配置仅写入本地忽略目录，支持后续按模块平滑扩展</p>
+        </div>
+        <button id="settings-close-x" type="button" class="icon-btn" aria-label="关闭系统设置" title="关闭 (Esc)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M18 6L6 18M6 6L18 18" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="settings-body">
+        <!-- 二级导航菜单 -->
+        <nav class="settings-nav" role="tablist" aria-label="设置分类菜单">
+          <button type="button" class="snav-item active" role="tab" aria-selected="true" data-settings-tab="notifications">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M18 8A6 6 0 0 0 6 8C6 15 3 17 3 17H21S18 15 18 8Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+              <path d="M13.73 21A2 2 0 0 1 10.27 21" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <span class="snav-label">通知</span>
+            <span id="nav-bark-count" class="count-pill mono">0</span>
+          </button>
+
+          <button type="button" class="snav-item" role="tab" aria-selected="false" data-settings-tab="automation">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/>
+              <path d="M12 7V12L15 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <span class="snav-label">自动化</span>
+          </button>
+
+          <button type="button" class="snav-item" role="tab" aria-selected="false" data-settings-tab="system">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 2L2 7L12 12L22 7L12 2Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+              <path d="M2 17L12 22L22 17M2 12L12 17L22 12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="snav-label">系统与扩展</span>
+          </button>
+        </nav>
+
+        <!-- 右侧设置内容区 -->
+        <div class="settings-content">
+          <!-- 二级菜单 1：通知（Apple Bark 多设备推送） -->
+          <div class="settings-pane" id="pane-notifications" role="tabpanel">
+            <div class="privacy-note">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M12 22S20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+                <path d="M9 12L11 14L15 10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span>所有 Bark 地址与 Key 仅保存在本机 <code class="mono">data/processed/dashboard_config.json</code>（已忽略），绝不上传 GitHub。</span>
+            </div>
+
+            <div class="s-group">
+              <div class="s-group-title">Apple Bark 手机推送规则</div>
+              <div class="s-row">
+                <div class="s-row-text">
+                  <div class="s-label">启用 Bark 手机推送</div>
+                  <div class="s-hint">交易日 09:25:05 自动重打分完成后直达 Apple 设备</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfg-bark-enabled" checked aria-label="启用 Bark 手机推送" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+
+              <div class="s-row">
+                <div class="s-row-text">
+                  <div class="s-label">仅在有下单建议时推送</div>
+                  <div class="s-hint">当日无命中标的或休市回放时不打扰；关闭后空仓也会发简报</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfg-bark-only-picks" checked aria-label="仅在有下单建议时推送" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+
+              <div class="s-row">
+                <div class="s-row-text">
+                  <div class="s-label">四层模型熔断时同步强告警</div>
+                  <div class="s-hint">触发禁买红线（size_mult = 0.0）立即发送手机告警</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfg-bark-on-halt" checked aria-label="四层模型熔断时同步强告警" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+
+              <div class="s-row s-row-split">
+                <div class="s-field">
+                  <label for="cfg-bark-level" class="s-label">iOS 通知级别</label>
+                  <select id="cfg-bark-level" class="s-select">
+                    <option value="timeSensitive">时效性通知（可穿透专注模式）</option>
+                    <option value="active">常规提醒（立即亮屏响铃）</option>
+                    <option value="passive">静默收纳（仅入通知中心）</option>
+                  </select>
+                </div>
+                <div class="s-field">
+                  <label for="cfg-bark-group" class="s-label">通知分组名称</label>
+                  <input id="cfg-bark-group" type="text" class="s-input" maxlength="32" placeholder="量化主控" />
+                </div>
+              </div>
+            </div>
+
+            <div class="s-group">
+              <div class="s-group-head">
+                <div class="s-group-title">多设备 Bark 链接列表</div>
+                <span class="muted-xs">支持填入多台 iPhone / iPad / Mac</span>
+              </div>
+
+              <div class="bark-add-bar">
+                <div class="bark-add-name">
+                  <label for="new-bark-name" class="sr-only">设备备注名</label>
+                  <input id="new-bark-name" type="text" class="s-input" maxlength="32" placeholder="备注 (如 iPhone)" autocomplete="off" />
+                </div>
+                <div class="bark-add-url">
+                  <label for="new-bark-url" class="sr-only">Bark 推送地址</label>
+                  <input id="new-bark-url" type="url" class="s-input mono" placeholder="https://api.day.app/你的Key" aria-describedby="bark-add-error" autocomplete="off" />
+                </div>
+                <button id="btn-add-bark" type="button" class="btn btn-secondary btn-sm">添加设备</button>
+              </div>
+              <div id="bark-add-error" class="field-error hidden" role="alert"></div>
+
+              <div id="bark-device-list" class="bark-list"></div>
+            </div>
+
+            <div class="settings-footer">
+              <button id="btn-test-bark-all" type="button" class="btn btn-secondary btn-sm">发送测试通知</button>
+              <div class="settings-footer-right">
+                <button id="settings-cancel" type="button" class="btn btn-secondary btn-sm">取消</button>
+                <button id="btn-save-notifications" type="button" class="btn btn-primary btn-sm">保存设置</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 二级菜单 2：自动化（与主界面开关实时联动） -->
+          <div class="settings-pane hidden" id="pane-automation" role="tabpanel">
+            <div class="s-group">
+              <div class="s-group-title">交易日自动调度开关</div>
+              <div class="s-row">
+                <div class="s-row-text">
+                  <div class="s-label">09:25:05 自动开盘竞价选股</div>
+                  <div class="s-hint">交易日集合竞价结束后自动拉取全主板开盘价并推送建议</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfg-auto-0925" checked aria-label="设置内开关 09:25 自动选股" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="s-row">
+                <div class="s-row-text">
+                  <div class="s-label">18:30:00 自动盘后增量与对账</div>
+                  <div class="s-hint">自动补齐龙虎榜、席位明细、日/分钟线及 V2 滚动因果结算</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfg-auto-1830" checked aria-label="设置内开关 18:30 自动盘后更新" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="s-row">
+                <div class="s-row-text">
+                  <div class="s-label">桌面端提示音</div>
+                  <div class="s-hint">前端收到新信号或健康告警时播放轻量提示音</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="cfg-sound-enabled" checked aria-label="设置内开关桌面提示音" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- 二级菜单 3：系统与扩展（预留后续功能扩展入口） -->
+          <div class="settings-pane hidden" id="pane-system" role="tabpanel">
+            <div class="s-group">
+              <div class="s-group-title">配置与安全架构</div>
+              <dl class="kv-list" style="margin-top:0">
+                <div class="kv-row"><dt>本地配置文件</dt><dd class="mono">data/processed/dashboard_config.json</dd></div>
+                <div class="kv-row"><dt>Git 隐私隔离</dt><dd class="val-down">已受 .gitignore 保护，绝不入库</dd></div>
+                <div class="kv-row"><dt>策略仓位上限</dt><dd class="mono">2 槽 × 25%（总仓 50%）</dd></div>
+                <div class="kv-row"><dt>扩展能力预留</dt><dd>左侧二级菜单支持继续接入数据源、风控阈值、导出等模块</dd></div>
+              </dl>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- 非抢焦 Toast 反馈容器 -->
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
 
   <script src="/static/intro-data.js?v=1.3"></script>
   <script src="/static/intro.js?v=1.3"></script>
-  <script src="/static/app.js?v=2.5"></script>
+  <script src="/static/app.js?v=2.6"></script>
 </body>
 </html>

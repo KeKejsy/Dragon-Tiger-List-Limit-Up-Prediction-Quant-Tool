@@ -32,11 +32,22 @@ CN_HOLIDAYS: set[str] = {
     "2027-09-15", "2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07",
 }
 
+DEFAULT_NOTIFICATIONS: dict[str, Any] = {
+    "bark_enabled": True,
+    "bark_only_on_picks": True,
+    "bark_on_halt": True,
+    "bark_level": "timeSensitive",
+    "bark_group": "量化主控",
+    "bark_sound": "minuet",
+    "bark_endpoints": [],
+}
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "auto_0925_enabled": True,
     "auto_1830_enabled": True,
     "sound_enabled": True,
     "last_auto_runs": {},
+    "notifications": DEFAULT_NOTIFICATIONS,
 }
 
 _IO_LOCK = threading.Lock()
@@ -98,10 +109,45 @@ def get_market_phase(now: datetime | None = None) -> dict[str, Any]:
     }
 
 
+def _normalize_notifications(raw: Any) -> dict[str, Any]:
+    out = dict(DEFAULT_NOTIFICATIONS)
+    out["bark_endpoints"] = []
+    if isinstance(raw, dict):
+        for k in ("bark_enabled", "bark_only_on_picks", "bark_on_halt"):
+            if k in raw:
+                out[k] = bool(raw[k])
+        if raw.get("bark_level") in ("active", "timeSensitive", "passive"):
+            out["bark_level"] = str(raw["bark_level"])
+        if isinstance(raw.get("bark_group"), str) and raw["bark_group"].strip():
+            out["bark_group"] = raw["bark_group"].strip()[:32]
+        if isinstance(raw.get("bark_sound"), str):
+            out["bark_sound"] = raw["bark_sound"].strip()[:32]
+        eps = raw.get("bark_endpoints")
+        if isinstance(eps, list):
+            cleaned = []
+            seen_urls: set[str] = set()
+            for idx, item in enumerate(eps, 1):
+                if not isinstance(item, dict):
+                    continue
+                url = str(item.get("url") or "").strip()
+                if not url or url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                cleaned.append({
+                    "id": str(item.get("id") or f"bark_{idx}"),
+                    "name": str(item.get("name") or f"设备 {idx}").strip()[:32],
+                    "url": url,
+                    "enabled": bool(item.get("enabled", True)),
+                })
+            out["bark_endpoints"] = cleaned
+    return out
+
+
 def load_config(path: Path = CONFIG_FILE) -> dict[str, Any]:
     with _IO_LOCK:
         cfg = dict(DEFAULT_CONFIG)
         cfg["last_auto_runs"] = {}
+        cfg["notifications"] = _normalize_notifications(None)
         if path.exists():
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
@@ -109,6 +155,7 @@ def load_config(path: Path = CONFIG_FILE) -> dict[str, Any]:
                     cfg.update(raw)
                     if not isinstance(cfg.get("last_auto_runs"), dict):
                         cfg["last_auto_runs"] = {}
+                    cfg["notifications"] = _normalize_notifications(raw.get("notifications"))
             except Exception:
                 pass
         return cfg

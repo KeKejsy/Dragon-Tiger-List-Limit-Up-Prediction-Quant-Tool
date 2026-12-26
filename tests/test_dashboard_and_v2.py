@@ -5,6 +5,7 @@ import importlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -13,6 +14,13 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+from src.dashboard.notify import (
+    build_signal_bark_message,
+    mask_bark_url,
+    normalize_bark_url,
+    notify_signal_via_bark,
+    send_bark_batch,
+)
 from src.dashboard.store import (
     append_log,
     get_market_phase,
@@ -235,6 +243,81 @@ class TestV2EngineConstantsAndTracking(unittest.TestCase):
             self.assertAlmostEqual(float(comb.loc[comb["上榜日"] == "2026-11-30", "net_p30_trail"].iloc[0]), 2.0)
             # 12-01 顺利拼接
             self.assertAlmostEqual(float(comb.loc[comb["上榜日"] == "2026-12-01", "net_p30_trail"].iloc[0]), 3.0)
+
+
+class TestBarkNotifications(unittest.TestCase):
+    def test_url_normalization_and_masking(self):
+        self.assertEqual(
+            normalize_bark_url("  HTTPS://api.day.app/FAKE_DEVICE_KEY_987654/  "),
+            "https://api.day.app/FAKE_DEVICE_KEY_987654",
+        )
+        self.assertEqual(
+            mask_bark_url("https://api.day.app/FAKE_DEVICE_KEY_987654"),
+            "https://api.day.app/FAKE...7654",
+        )
+        with self.assertRaises(ValueError):
+            normalize_bark_url("https://api.day.app/")
+        with self.assertRaises(ValueError):
+            normalize_bark_url("ftp://api.day.app/abc")
+
+    def test_build_message_respects_only_on_picks_and_halt(self):
+        cfg_only = {"bark_enabled": True, "bark_only_on_picks": True, "bark_on_halt": True, "bark_level": "timeSensitive"}
+        empty_res = {"target_day": "2026-12-28", "health": {"can_trade": True, "level": "正常"}, "picks": [], "n_candidates_scored": 20}
+        self.assertIsNone(build_signal_bark_message(empty_res, cfg_only))
+
+        # 命中下单建议时生成包含限价与仓位的清晰正文
+        pick_res = {
+            "target_day": "2026-12-28",
+            "health": {"can_trade": True, "level": "正常"},
+            "picks": [{
+                "rank": 1, "code": "600001", "name": "示例股份",
+                "limit_buy_price": 12.34, "slot_alloc_pct": 25.0,
+                "t1_gap_pct": -3.21, "q180_pct": 97.5,
+            }],
+        }
+        built = build_signal_bark_message(pick_res, cfg_only)
+        self.assertIsNotNone(built)
+        title, body, level = built
+        self.assertIn("命中 1 只", title)
+        self.assertIn("600001", body)
+        self.assertIn("12.34", body)
+        self.assertEqual(level, "timeSensitive")
+
+        # 四层熔断时即使 picks 为空也发送禁买强告警
+        halt_res = {"target_day": "2026-12-28", "health": {"can_trade": False, "level": "停用", "reasons": ["L2 连亏 8 笔"]}, "picks": []}
+        h_built = build_signal_bark_message(halt_res, cfg_only)
+        self.assertIsNotNone(h_built)
+        self.assertIn("熔断禁买", h_built[0])
+
+    @patch("src.dashboard.notify.requests.post")
+    def test_multi_device_batch_and_config_persistence(self, mock_post):
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"code": 200, "message": "success"}
+        mock_post.return_value = resp
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = Path(td) / "cfg.json"
+            cfg = load_config(path=cfg_p)
+            cfg["notifications"]["bark_endpoints"] = [
+                {"id": "d1", "name": "iPhone", "url": "https://api.day.app/TESTKEY_ALPHA_1111", "enabled": True},
+                {"id": "d2", "name": "iPad", "url": "https://api.day.app/TESTKEY_BETA_2222", "enabled": True},
+                {"id": "d3", "name": "OffDev", "url": "https://api.day.app/TESTKEY_OFF_3333", "enabled": False},
+            ]
+            save_config(cfg, path=cfg_p)
+            reloaded = load_config(path=cfg_p)
+            self.assertEqual(len(reloaded["notifications"]["bark_endpoints"]), 3)
+
+            pick_res = {
+                "target_day": "2026-12-28",
+                "health": {"can_trade": True, "level": "正常"},
+                "picks": [{"rank": 1, "code": "600001", "name": "示例", "limit_buy_price": 10.0, "slot_alloc_pct": 25.0, "t1_gap_pct": -2.5, "q180_pct": 96.0}],
+            }
+            out = notify_signal_via_bark(pick_res, reloaded)
+            self.assertFalse(out["skipped"])
+            self.assertEqual(out["sent"], 2)
+            self.assertEqual(out["failed"], 0)
+            self.assertEqual(mock_post.call_count, 2)
 
 
 if __name__ == "__main__":

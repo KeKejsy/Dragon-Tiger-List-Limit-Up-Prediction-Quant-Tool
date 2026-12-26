@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 
+from src.dashboard.notify import notify_signal_via_bark
 from src.dashboard.store import (
     append_log,
     is_cn_trading_day,
@@ -163,6 +164,25 @@ class QuantScheduler:
                     f"{label}完成：命中 {n_picks} 只（耗时 {res['elapsed_sec']}s）",
                     f"目标日 {res['target_day']} | 状态 {health_lvl} | 标的：{names}",
                 )
+
+                # 仅在 09:25 实时盘口模式（含 09:25:05 自动触发与手动实时扫描）发送 Apple Bark 手机通知
+                if mode == "live":
+                    bark_res = notify_signal_via_bark(res, load_config())
+                    if bark_res.get("skipped"):
+                        self.log("INFO", "NOTIFY", "Bark 推送已跳过", str(bark_res.get("reason", "")))
+                    elif bark_res.get("sent", 0) > 0 and bark_res.get("failed", 0) == 0:
+                        devs = "、".join(r["name"] for r in bark_res.get("results", []) if r["ok"])
+                        self.log("SUCCESS", "NOTIFY", f"Bark 已推送至 {bark_res['sent']} 台设备",
+                                 f"{bark_res.get('title', '')} | 设备：{devs}")
+                    else:
+                        errs = "；".join(
+                            f"{r['name']}({r['url_masked']}): {r['message']}"
+                            for r in bark_res.get("results", []) if not r["ok"]
+                        )
+                        self.log("WARN", "NOTIFY",
+                                 f"Bark 推送部分/全部失败（成功 {bark_res.get('sent', 0)} / 失败 {bark_res.get('failed', 0)}）",
+                                 errs)
+
                 self._emit("signal_alert", {
                     "mode": mode,
                     "n_picks": n_picks,

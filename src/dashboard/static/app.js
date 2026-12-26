@@ -18,6 +18,9 @@
     next1830Sec: 0,
     pendingAction: null,
     lastFocusEl: null,
+    settingsTab: "notifications",
+    draftEndpoints: [],
+    revealedEndpointIds: new Set(),
   };
 
   const $ = (id) => document.getElementById(id);
@@ -40,6 +43,8 @@
     info: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.9"/><path d="M12 10V16M12 7H12.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
     copy: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none"><rect x="9" y="9" width="13" height="13" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M5 15H4A2 2 0 0 1 2 13V4A2 2 0 0 1 4 2H13A2 2 0 0 1 15 4V5" stroke="currentColor" stroke-width="1.8"/></svg>`,
     check: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none"><path d="M20 6L9 17L4 12" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    eye: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M1 12S5 5 12 5S23 12 23 12S19 19 12 19S1 12 1 12Z" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8"/></svg>`,
+    trash: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M3 6H21M8 6V4A2 2 0 0 1 10 2H14A2 2 0 0 1 16 4V6M19 6L18 20A2 2 0 0 1 16 22H8A2 2 0 0 1 6 20L5 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   };
 
   // --- 主题与 3:2 双视图偏好 ---
@@ -229,10 +234,20 @@
     // 4. 自动化开关与执行锁
     $("toggle-0925").checked = !!sched.auto_0925_enabled;
     $("toggle-1830").checked = !!sched.auto_1830_enabled;
+    $("cfg-auto-0925").checked = !!sched.auto_0925_enabled;
+    $("cfg-auto-1830").checked = !!sched.auto_1830_enabled;
     state.soundEnabled = !!sched.sound_enabled;
+    $("cfg-sound-enabled").checked = state.soundEnabled;
     $("btn-sound").setAttribute("aria-pressed", String(state.soundEnabled));
     $("icon-sound-on").classList.toggle("hidden", !state.soundEnabled);
     $("icon-sound-off").classList.toggle("hidden", state.soundEnabled);
+
+    // 4b. 顶部设置图标 Bark 就绪小绿点同步
+    const ncfg = data.notifications || {};
+    const activeBarkCount = (ncfg.bark_endpoints || []).filter((x) => x.enabled !== false && x.url).length;
+    const barkArmed = !!ncfg.bark_enabled && activeBarkCount > 0;
+    $("settings-bark-dot").classList.toggle("hidden", !barkArmed);
+    $("nav-bark-count").textContent = String(activeBarkCount);
 
     const running = !!sched.running_job;
     document.querySelectorAll("[data-job]").forEach((btn) => {
@@ -987,6 +1002,203 @@
     fetchState();
   }
 
+  // --- 系统设置弹窗（二级菜单：通知 / 自动化 / 系统与扩展） ---
+  function maskUrlClient(raw) {
+    try {
+      const u = new URL(raw);
+      const segs = u.pathname.split("/").filter(Boolean);
+      if (!segs.length) return `${u.origin}/***`;
+      const k = segs[segs.length - 1];
+      segs[segs.length - 1] = k.length > 10 ? `${k.slice(0, 4)}...${k.slice(-4)}` : "***";
+      return `${u.origin}/${segs.join("/")}`;
+    } catch (_) {
+      return "***";
+    }
+  }
+
+  function validateBarkUrlClient(raw) {
+    const s = (raw || "").trim();
+    if (!s) return "请输入 Bark 推送地址";
+    if (!/^https?:\/\//i.test(s)) return "地址必须以 http:// 或 https:// 开头";
+    try {
+      const u = new URL(s);
+      const path = u.pathname.replace(/\/+$/, "");
+      if (!u.hostname || !path || path === "/") {
+        return "地址缺少设备 Key（例如 https://api.day.app/你的Key）";
+      }
+      return "";
+    } catch (_) {
+      return "地址格式无效，请检查后重试";
+    }
+  }
+
+  function switchSettingsTab(tab) {
+    state.settingsTab = tab;
+    document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+      const active = btn.dataset.settingsTab === tab;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+    ["notifications", "automation", "system"].forEach((name) => {
+      const pane = $(`pane-${name}`);
+      if (pane) pane.classList.toggle("hidden", name !== tab);
+    });
+  }
+
+  function renderBarkDeviceList() {
+    const box = $("bark-device-list");
+    const eps = state.draftEndpoints;
+    const activeCnt = eps.filter((e) => e.enabled).length;
+    $("nav-bark-count").textContent = String(activeCnt);
+
+    if (!eps.length) {
+      box.innerHTML = `<div class="empty-state">尚未添加任何 Bark 推送设备。填入上方链接并点击「添加设备」即可绑定多台 Apple 设备。</div>`;
+      return;
+    }
+
+    box.innerHTML = eps.map((ep) => {
+      const shownUrl = state.revealedEndpointIds.has(ep.id) ? ep.url : maskUrlClient(ep.url);
+      return `
+        <div class="bark-item" data-ep-id="${esc(ep.id)}">
+          <div class="bark-item-info">
+            <div class="bark-item-name">${esc(ep.name)}</div>
+            <div class="bark-item-url mono">${esc(shownUrl)}</div>
+          </div>
+          <div class="bark-item-ops">
+            <button type="button" class="icon-btn" data-ep-reveal="${esc(ep.id)}" aria-label="显示或隐藏完整 Key" title="显示 / 隐藏完整地址">${ICONS.eye}</button>
+            <button type="button" class="btn-ghost" data-ep-test="${esc(ep.id)}" title="向该设备发送测试推送">测试</button>
+            <label class="switch" title="启用或停用该设备">
+              <input type="checkbox" data-ep-toggle="${esc(ep.id)}" ${ep.enabled ? "checked" : ""} aria-label="开关设备 ${esc(ep.name)}" />
+              <span class="switch-track"></span>
+            </label>
+            <button type="button" class="icon-btn" data-ep-del="${esc(ep.id)}" aria-label="删除设备 ${esc(ep.name)}" title="删除设备">${ICONS.trash}</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function openSettings(tab = "notifications") {
+    state.lastFocusEl = document.activeElement;
+    const ncfg = (state.data && state.data.notifications) || {};
+    $("cfg-bark-enabled").checked = ncfg.bark_enabled !== false;
+    $("cfg-bark-only-picks").checked = ncfg.bark_only_on_picks !== false;
+    $("cfg-bark-on-halt").checked = ncfg.bark_on_halt !== false;
+    $("cfg-bark-level").value = ncfg.bark_level || "timeSensitive";
+    $("cfg-bark-group").value = ncfg.bark_group || "量化主控";
+    state.draftEndpoints = (ncfg.bark_endpoints || []).map((x, idx) => ({
+      id: x.id || `bark_${idx + 1}`,
+      name: x.name || `设备 ${idx + 1}`,
+      url: x.url || "",
+      enabled: x.enabled !== false,
+    }));
+    state.revealedEndpointIds = new Set();
+    $("new-bark-name").value = "";
+    $("new-bark-url").value = "";
+    $("bark-add-error").classList.add("hidden");
+    renderBarkDeviceList();
+    switchSettingsTab(tab);
+    $("settings-backdrop").classList.remove("hidden");
+    $("settings-close-x").focus();
+  }
+
+  function closeSettings() {
+    $("settings-backdrop").classList.add("hidden");
+    if (state.lastFocusEl && typeof state.lastFocusEl.focus === "function") {
+      state.lastFocusEl.focus();
+    }
+  }
+
+  async function saveNotificationsConfig() {
+    const btn = $("btn-save-notifications");
+    btn.disabled = true;
+    try {
+      const payload = {
+        bark_enabled: $("cfg-bark-enabled").checked,
+        bark_only_on_picks: $("cfg-bark-only-picks").checked,
+        bark_on_halt: $("cfg-bark-on-halt").checked,
+        bark_level: $("cfg-bark-level").value,
+        bark_group: $("cfg-bark-group").value.trim() || "量化主控",
+        bark_sound: "minuet",
+        bark_endpoints: state.draftEndpoints,
+      };
+      const r = await fetch("/api/settings/notifications", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const js = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        showToast(js.detail || "保存通知设置失败");
+        return;
+      }
+      showToast("Bark 通知设置已保存至本地");
+      closeSettings();
+      fetchState();
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function testBarkEndpoint(singleEp = null, triggerBtn = null) {
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      const body = {
+        level: $("cfg-bark-level").value,
+        group: $("cfg-bark-group").value.trim() || "量化主控",
+      };
+      if (singleEp) {
+        body.url = singleEp.url;
+        body.name = singleEp.name;
+      } else {
+        // 测试全部时先确认草稿列表中有启用设备，逐台按当前草稿并发或走后端已保存列表
+        const activeDrafts = state.draftEndpoints.filter((x) => x.enabled);
+        if (!activeDrafts.length) {
+          showToast("请先添加并启用至少一台 Bark 设备");
+          return;
+        }
+        // 自动先同步保存再测试，避免用户刚添加未点保存导致测试旧列表
+        const saveResp = await fetch("/api/settings/notifications", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            bark_enabled: $("cfg-bark-enabled").checked,
+            bark_only_on_picks: $("cfg-bark-only-picks").checked,
+            bark_on_halt: $("cfg-bark-on-halt").checked,
+            bark_level: $("cfg-bark-level").value,
+            bark_group: $("cfg-bark-group").value.trim() || "量化主控",
+            bark_sound: "minuet",
+            bark_endpoints: state.draftEndpoints,
+          }),
+        });
+        if (!saveResp.ok) {
+          const errJs = await saveResp.json().catch(() => ({}));
+          showToast(errJs.detail || "地址校验未通过");
+          return;
+        }
+      }
+      const r = await fetch("/api/settings/notifications/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const js = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        showToast(js.detail || "测试推送失败");
+        return;
+      }
+      if (js.ok) {
+        showToast(`测试通知已送达（成功 ${js.sent} 台设备）`);
+      } else {
+        const firstErr = (js.results || []).find((x) => !x.ok);
+        showToast(`推送失败：${firstErr ? firstErr.message : "请检查网络与 Key"}`);
+      }
+      fetchState();
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
   // --- 确认弹窗与完整键盘焦点陷阱 (WAI-ARIA APG) ---
   function openConfirm({ title, body, risk, danger = false, onConfirm }) {
     state.lastFocusEl = document.activeElement;
@@ -1062,6 +1274,102 @@
     });
 
     $("btn-refresh").addEventListener("click", () => fetchState(true));
+    $("btn-settings").addEventListener("click", () => openSettings("notifications"));
+    $("settings-close-x").addEventListener("click", closeSettings);
+    $("settings-cancel").addEventListener("click", closeSettings);
+    $("settings-backdrop").addEventListener("click", (e) => {
+      if (e.target === $("settings-backdrop")) closeSettings();
+    });
+
+    document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => switchSettingsTab(btn.dataset.settingsTab));
+    });
+
+    $("new-bark-url").addEventListener("input", () => {
+      $("bark-add-error").classList.add("hidden");
+    });
+    $("new-bark-url").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        $("btn-add-bark").click();
+      }
+    });
+
+    $("btn-add-bark").addEventListener("click", () => {
+      const rawUrl = $("new-bark-url").value.trim();
+      const err = validateBarkUrlClient(rawUrl);
+      const errEl = $("bark-add-error");
+      if (err) {
+        errEl.textContent = err;
+        errEl.classList.remove("hidden");
+        $("new-bark-url").focus();
+        return;
+      }
+      const norm = rawUrl.replace(/\/+$/, "");
+      if (state.draftEndpoints.some((x) => x.url.replace(/\/+$/, "") === norm)) {
+        errEl.textContent = "该 Bark 推送地址已在列表中";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      const label = $("new-bark-name").value.trim() || `Apple 设备 ${state.draftEndpoints.length + 1}`;
+      state.draftEndpoints.push({
+        id: `bark_${Date.now()}`,
+        name: label,
+        url: norm,
+        enabled: true,
+      });
+      $("new-bark-name").value = "";
+      $("new-bark-url").value = "";
+      errEl.classList.add("hidden");
+      renderBarkDeviceList();
+      showToast(`已添加设备：${label}（请点击「保存设置」生效）`);
+    });
+
+    $("bark-device-list").addEventListener("click", (e) => {
+      const rev = e.target.closest("[data-ep-reveal]");
+      if (rev) {
+        const id = rev.dataset.epReveal;
+        if (state.revealedEndpointIds.has(id)) state.revealedEndpointIds.delete(id);
+        else state.revealedEndpointIds.add(id);
+        renderBarkDeviceList();
+        return;
+      }
+      const tst = e.target.closest("[data-ep-test]");
+      if (tst) {
+        const ep = state.draftEndpoints.find((x) => x.id === tst.dataset.epTest);
+        if (ep) testBarkEndpoint(ep, tst);
+        return;
+      }
+      const del = e.target.closest("[data-ep-del]");
+      if (del) {
+        state.draftEndpoints = state.draftEndpoints.filter((x) => x.id !== del.dataset.epDel);
+        renderBarkDeviceList();
+      }
+    });
+
+    $("bark-device-list").addEventListener("change", (e) => {
+      const tgl = e.target.closest("[data-ep-toggle]");
+      if (!tgl) return;
+      const ep = state.draftEndpoints.find((x) => x.id === tgl.dataset.epToggle);
+      if (ep) {
+        ep.enabled = tgl.checked;
+        renderBarkDeviceList();
+      }
+    });
+
+    $("btn-save-notifications").addEventListener("click", saveNotificationsConfig);
+    $("btn-test-bark-all").addEventListener("click", (e) => testBarkEndpoint(null, e.currentTarget));
+
+    // 设置弹窗内「自动化」页签开关与主栏实时联动
+    $("cfg-auto-0925").addEventListener("change", (e) => {
+      patchConfig({ auto_0925_enabled: e.target.checked });
+    });
+    $("cfg-auto-1830").addEventListener("change", (e) => {
+      patchConfig({ auto_1830_enabled: e.target.checked });
+    });
+    $("cfg-sound-enabled").addEventListener("change", (e) => {
+      patchConfig({ sound_enabled: e.target.checked });
+    });
 
     document.querySelectorAll("[data-layout-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1151,6 +1459,15 @@
     });
 
     document.addEventListener("keydown", (e) => {
+      const settingsOpen = !$("settings-backdrop").classList.contains("hidden");
+      if (settingsOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeSettings();
+        }
+        return;
+      }
+
       const modalOpen = !$("modal-backdrop").classList.contains("hidden");
       if (modalOpen) {
         if (e.key === "Escape") {
